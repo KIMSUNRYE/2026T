@@ -620,16 +620,25 @@ def export_xlsx(
         sheet.append(headers)
         for student in members:
             scores = {question.form_number: question.earned for question in student.questions}
-            failed = []
+            failed_by_question = []
             for question in student.questions:
+                failed_criteria = []
                 for item in question.criteria:
                     if item.earned < item.maximum:
-                        failed.append(f"{question.form_number}번 {item.label}: {item.reason}")
+                        failed_criteria.append(f"{item.label}: {item.reason}")
+                if failed_criteria:
+                    failed_by_question.append(
+                        f"{question.form_number}번 " + " / ".join(failed_criteria)
+                    )
+            details = "\n".join(failed_by_question)
+            notes = "; ".join(student.notes)
             sheet.append([
                 student.student_id, student.name, student.filename,
                 *[scores.get(number, 0) for number in range(1, 11)],
-                student.total, "; ".join(student.notes), "; ".join(failed),
+                student.total, notes, details,
             ])
+            visible_lines = max(1, details.count("\n") + 1, notes.count("\n") + 1)
+            sheet.row_dimensions[sheet.max_row].height = max(18, visible_lines * 16)
 
         sheet.freeze_panes = "D2"
         sheet.auto_filter.ref = f"A1:P{max(1, sheet.max_row)}"
