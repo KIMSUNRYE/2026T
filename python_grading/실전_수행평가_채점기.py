@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import json
+import os
 import re
+import sys
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,12 +20,119 @@ FORM_TO_CANONICAL = {
     "짝수형": {1: 3, 2: 10, 3: 6, 4: 9, 5: 1, 6: 2, 7: 8, 8: 7, 9: 4, 10: 5},
 }
 
-QUESTION_MAX = {1: 1, 2: 1, 3: 3, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1}
-QUESTION_TITLES = {
-    1: "format()", 2: "정수 형변환", 3: "인구수와 f-string", 4: "% 서식과 소수점",
-    5: "print sep", 6: "몫·나머지 연산", 7: "print end", 8: "나이 형변환",
-    9: "비교·논리 연산", 10: "문자열 연산",
+QUESTION_DESCRIPTIONS = {
+    1: "화씨 온도를 format()으로 출력",
+    2: "실수를 int()로 정수 변환",
+    3: "인구수를 f-string과 천 단위 쉼표로 출력",
+    4: "지구 평균 반지름을 % 서식으로 출력",
+    5: "sep으로 두 문자열 사이에 ♥ 출력",
+    6: "일수를 주·일로 계산",
+    7: "end로 두 print문을 한 줄에 출력",
+    8: "출생 연도로 나이 계산",
+    9: "구매액·회원 등급으로 무료 배송 판정",
+    10: "문자열 반복과 연결로 보고서 제목 완성",
 }
+
+DEFAULT_CRITERIA = {
+    1: [("format() 이용", 1)],
+    2: [("정수 형변환", 1)],
+    3: [("population 정수값", 1), ("f-string 활용", 1), ("천 단위 쉼표", 1)],
+    4: [("서식지정자 이용", 1), ("소수 이하 1자리", 1)],
+    5: [("print sep", 1)],
+    6: [("몫·나머지 연산", 1)],
+    7: [("print end", 1)],
+    8: [("형변환하여 나이 계산", 1)],
+    9: [("비교·논리 연산", 1)],
+    10: [("문자열 연산", 1)],
+}
+
+
+def make_default_rules() -> dict[str, dict]:
+    return {
+        str(number): {
+            "problem": QUESTION_DESCRIPTIONS[number],
+            "criteria": [
+                {
+                    "id": f"builtin-{number}-{index}",
+                    "label": label,
+                    "points": points,
+                    "builtin_label": label,
+                    "alternatives": [],
+                }
+                for index, (label, points) in enumerate(DEFAULT_CRITERIA[number], 1)
+            ],
+        }
+        for number in range(1, 11)
+    }
+
+
+def rules_file_path() -> Path:
+    base = Path(os.environ.get("APPDATA", Path.home())) / "PythonGrading"
+    return base / "grading_rules.json"
+
+
+def normalize_rules(payload: object) -> dict[str, dict]:
+    defaults = make_default_rules()
+    if not isinstance(payload, dict):
+        return defaults
+    normalized: dict[str, dict] = {}
+    for number in range(1, 11):
+        key = str(number)
+        source = payload.get(key, {})
+        if not isinstance(source, dict):
+            source = {}
+        criteria = []
+        raw_criteria = source.get("criteria", [])
+        if isinstance(raw_criteria, list):
+            for index, item in enumerate(raw_criteria):
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("label", "")).strip()
+                try:
+                    points = float(item.get("points", 1))
+                except (TypeError, ValueError):
+                    points = 1
+                if not label or points <= 0:
+                    continue
+                alternatives = item.get("alternatives", [])
+                if not isinstance(alternatives, list):
+                    alternatives = []
+                criteria.append({
+                    "id": str(item.get("id") or f"custom-{number}-{index}-{uuid.uuid4().hex[:8]}"),
+                    "label": label,
+                    "points": points,
+                    "builtin_label": str(item.get("builtin_label", "")).strip(),
+                    "alternatives": [str(value).strip() for value in alternatives if str(value).strip()],
+                })
+        normalized[key] = {
+            "problem": str(source.get("problem") or defaults[key]["problem"]).strip(),
+            "criteria": criteria or copy.deepcopy(defaults[key]["criteria"]),
+        }
+    return normalized
+
+
+def load_rules() -> dict[str, dict]:
+    path = rules_file_path()
+    if not path.exists():
+        return make_default_rules()
+    try:
+        return normalize_rules(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return make_default_rules()
+
+
+def save_rules(rules: dict[str, dict]) -> None:
+    path = rules_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(normalize_rules(rules), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def question_max(rules: dict[str, dict], canonical: int) -> float:
+    return sum(float(item.get("points", 0)) for item in rules[str(canonical)]["criteria"])
+
+
+def total_max(rules: dict[str, dict]) -> float:
+    return sum(question_max(rules, number) for number in range(1, 11))
 
 
 @dataclass
@@ -369,14 +480,81 @@ def grade_canonical(canonical: int, block: str) -> list[CriterionResult]:
     return []
 
 
-def grade_student(path: str | Path) -> StudentResult:
+def compact_code(text: str) -> str:
+    return re.sub(r"\s+", "", active_code(text))
+
+
+def alternative_matches(block: str, alternative: str) -> bool:
+    """Match an accepted code snippet as an AST subtree, with a text fallback."""
+    student_code = active_code(block)
+    if not student_code or not alternative.strip():
+        return False
+    try:
+        student_tree = ast.parse(student_code)
+        answer_tree = ast.parse(alternative)
+    except SyntaxError:
+        normalized = re.sub(r"\s+", "", alternative)
+        return bool(normalized) and normalized in compact_code(block)
+
+    student_nodes = {
+        ast.dump(node, include_attributes=False)
+        for node in ast.walk(student_tree)
+    }
+    expected_nodes: list[ast.AST] = []
+    for statement in answer_tree.body:
+        if isinstance(statement, ast.Expr):
+            expected_nodes.append(statement.value)
+        else:
+            expected_nodes.append(statement)
+    return bool(expected_nodes) and all(
+        ast.dump(node, include_attributes=False) in student_nodes
+        for node in expected_nodes
+    )
+
+
+def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list[CriterionResult]:
+    builtins = {item.label: item for item in grade_canonical(canonical, block)}
+    graded: list[CriterionResult] = []
+    for criterion in rules[str(canonical)]["criteria"]:
+        label = str(criterion["label"])
+        points = float(criterion["points"])
+        builtin = builtins.get(str(criterion.get("builtin_label", "")))
+        builtin_ok = bool(builtin and builtin.earned >= builtin.maximum)
+        matched_answer = next(
+            (answer for answer in criterion.get("alternatives", []) if alternative_matches(block, answer)),
+            None,
+        )
+        ok = builtin_ok or matched_answer is not None
+        if builtin_ok:
+            reason = builtin.reason
+        elif matched_answer is not None:
+            preview = " ".join(matched_answer.split())
+            if len(preview) > 55:
+                preview = preview[:52] + "..."
+            reason = f"등록된 유사답안 인정: {preview}"
+        elif builtin:
+            reason = builtin.reason
+        elif criterion.get("alternatives"):
+            reason = "등록된 유사답안과 일치하지 않음"
+        else:
+            reason = "판정할 유사답안이 등록되지 않음"
+        graded.append(CriterionResult(label, points if ok else 0, points, reason))
+    return graded
+
+
+def grade_student(path: str | Path, rules: dict[str, dict] | None = None) -> StudentResult:
+    rules = normalize_rules(rules) if rules is not None else load_rules()
     text = read_text(path)
     student_id, name, identity_repaired = identity_from_filename(path)
     if text.lstrip().startswith("Python ") or "========================================= RESTART:" in text:
         exam_type = detect_type(path, text, {})
         questions = [
             QuestionResult(form_no, FORM_TO_CANONICAL.get(exam_type, FORM_TO_CANONICAL["홀수형"])[form_no], [
-                CriterionResult("소스 코드", 0, QUESTION_MAX[FORM_TO_CANONICAL.get(exam_type, FORM_TO_CANONICAL["홀수형"])[form_no]], "파이썬 소스가 아닌 실행 기록")
+                CriterionResult(
+                    "소스 코드", 0,
+                    question_max(rules, FORM_TO_CANONICAL.get(exam_type, FORM_TO_CANONICAL["홀수형"])[form_no]),
+                    "파이썬 소스가 아닌 실행 기록",
+                )
             ]) for form_no in range(1, 11)
         ]
         notes = ["소스가 아닌 IDLE 실행 기록이 제출됨"]
@@ -395,9 +573,11 @@ def grade_student(path: str | Path) -> StudentResult:
         block = sections.get(form_no, "")
         canonical = identify_canonical_question(block) or mapping[form_no]
         if not block:
-            criteria = [CriterionResult("미작성", 0, QUESTION_MAX[canonical], "문항을 찾지 못함")]
+            criteria = grade_with_rules(canonical, "", rules)
+            for item in criteria:
+                item.reason = "문항을 찾지 못함"
         else:
-            criteria = grade_canonical(canonical, block)
+            criteria = grade_with_rules(canonical, block, rules)
             if not active_code(block):
                 for item in criteria:
                     item.reason = "문항 전체가 주석 처리되었거나 미작성"
@@ -409,7 +589,15 @@ def grade_student(path: str | Path) -> StudentResult:
     return StudentResult(Path(path).name, student_id, name, exam_type, questions, notes)
 
 
-def export_xlsx(results: list[StudentResult], output_path: str | Path) -> None:
+def format_points(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(value)
+
+
+def export_xlsx(
+    results: list[StudentResult], output_path: str | Path,
+    rules: dict[str, dict] | None = None,
+) -> None:
+    rules = normalize_rules(rules) if rules is not None else load_rules()
     try:
         from openpyxl import Workbook
         from openpyxl.formatting.rule import CellIsRule
@@ -424,7 +612,10 @@ def export_xlsx(results: list[StudentResult], output_path: str | Path) -> None:
         sheet = workbook.create_sheet(exam_type)
         members = sorted((row for row in results if row.exam_type == exam_type), key=lambda row: row.student_id)
         headers = ["학번", "이름", "파일명"]
-        headers += [f"{number}번\n({QUESTION_MAX[FORM_TO_CANONICAL[exam_type][number]]}점)" for number in range(1, 11)]
+        headers += [
+            f"{number}번\n({format_points(question_max(rules, FORM_TO_CANONICAL[exam_type][number]))}점)"
+            for number in range(1, 11)
+        ]
         headers += ["총점", "확인사항", "세부 판정"]
         sheet.append(headers)
         for student in members:
@@ -458,9 +649,327 @@ def export_xlsx(results: list[StudentResult], output_path: str | Path) -> None:
         if sheet.max_row >= 2:
             sheet.conditional_formatting.add(
                 f"N2:N{sheet.max_row}",
-                CellIsRule(operator="lessThan", formula=["13"], fill=PatternFill("solid", fgColor="FFF2CC")),
+                CellIsRule(
+                    operator="lessThan", formula=[format_points(total_max(rules))],
+                    fill=PatternFill("solid", fgColor="FFF2CC"),
+                ),
             )
     workbook.save(output_path)
+
+
+class CriterionDialog(tk.Toplevel):
+    def __init__(self, parent, title: str, label: str = "", points: float = 1):
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.result: tuple[str, float] | None = None
+        self.label_var = tk.StringVar(value=label)
+        self.points_var = tk.StringVar(value=format_points(float(points)))
+
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="채점기준").grid(row=0, column=0, sticky="w", pady=5)
+        label_entry = ttk.Entry(body, textvariable=self.label_var, width=46)
+        label_entry.grid(row=0, column=1, sticky="ew", pady=5)
+        ttk.Label(body, text="배점").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Entry(body, textvariable=self.points_var, width=12).grid(row=1, column=1, sticky="w", pady=5)
+        buttons = ttk.Frame(body)
+        buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="취소", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="확인", command=self._accept).pack(side="right", padx=6)
+        body.columnconfigure(1, weight=1)
+        label_entry.focus_set()
+        self.bind("<Return>", lambda _event: self._accept())
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _accept(self):
+        label = self.label_var.get().strip()
+        try:
+            points = float(self.points_var.get())
+        except ValueError:
+            messagebox.showwarning("배점 확인", "배점은 숫자로 입력해 주세요.", parent=self)
+            return
+        if not label:
+            messagebox.showwarning("채점기준 확인", "채점기준을 입력해 주세요.", parent=self)
+            return
+        if points <= 0:
+            messagebox.showwarning("배점 확인", "배점은 0보다 커야 합니다.", parent=self)
+            return
+        self.result = (label, points)
+        self.destroy()
+
+
+class AlternativeDialog(tk.Toplevel):
+    def __init__(self, parent, value: str = ""):
+        super().__init__(parent)
+        self.title("유사답안 입력")
+        self.geometry("680x360")
+        self.minsize(520, 280)
+        self.transient(parent)
+        self.grab_set()
+        self.result: str | None = None
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text="이 채점기준에서 정답으로 인정할 코드 한 가지를 입력하세요.\n여러 줄 코드도 입력할 수 있으며, 유사답안은 하나씩 여러 개 등록할 수 있습니다.",
+        ).pack(anchor="w", pady=(0, 8))
+        self.text = tk.Text(body, wrap="none", undo=True, font=("Consolas", 11), height=10)
+        self.text.pack(fill="both", expand=True)
+        self.text.insert("1.0", value)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="취소", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="저장", command=self._accept).pack(side="right", padx=6)
+        self.text.focus_set()
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _accept(self):
+        value = self.text.get("1.0", "end-1c").strip()
+        if not value:
+            messagebox.showwarning("유사답안 확인", "유사답안 코드를 입력해 주세요.", parent=self)
+            return
+        self.result = value
+        self.destroy()
+
+
+class RulesEditor(tk.Toplevel):
+    def __init__(self, app: "GraderApp"):
+        super().__init__(app)
+        self.app = app
+        self.rules = copy.deepcopy(app.rules)
+        self.current_number: int | None = None
+        self.problem_var = tk.StringVar()
+        self.title("문제별 배점기준·유사답안 설정")
+        self.geometry("1180x680")
+        self.minsize(980, 560)
+        self.transient(app)
+        self.grab_set()
+        self._build()
+        self.problem_list.selection_set(0)
+        self._select_problem()
+
+    def _build(self):
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(
+            outer,
+            text="문제를 선택한 뒤 채점기준을 여러 개 만들고, 각 기준마다 인정할 유사답안을 여러 개 등록할 수 있습니다.",
+        ).pack(anchor="w", pady=(0, 10))
+
+        panes = ttk.Panedwindow(outer, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+
+        problem_frame = ttk.LabelFrame(panes, text="문제 (문제번호가 아닌 내용으로 선택)", padding=8)
+        criterion_frame = ttk.LabelFrame(panes, text="문제별 배점기준", padding=8)
+        answer_frame = ttk.LabelFrame(panes, text="선택한 기준의 유사답안", padding=8)
+        panes.add(problem_frame, weight=3)
+        panes.add(criterion_frame, weight=4)
+        panes.add(answer_frame, weight=5)
+
+        self.problem_list = tk.Listbox(problem_frame, exportselection=False, activestyle="none")
+        self.problem_list.pack(fill="both", expand=True)
+        self.problem_list.bind("<<ListboxSelect>>", lambda _event: self._select_problem())
+        ttk.Label(problem_frame, text="문제 설명").pack(anchor="w", pady=(10, 3))
+        ttk.Entry(problem_frame, textvariable=self.problem_var).pack(fill="x")
+        ttk.Button(problem_frame, text="문제 설명 적용", command=self._apply_problem_name).pack(fill="x", pady=(6, 0))
+        self._refresh_problem_list()
+
+        self.criteria_tree = ttk.Treeview(
+            criterion_frame, columns=("label", "points"), show="headings", selectmode="browse",
+        )
+        self.criteria_tree.heading("label", text="채점기준")
+        self.criteria_tree.heading("points", text="배점")
+        self.criteria_tree.column("label", width=225, anchor="w")
+        self.criteria_tree.column("points", width=55, anchor="center", stretch=False)
+        self.criteria_tree.pack(fill="both", expand=True)
+        self.criteria_tree.bind("<<TreeviewSelect>>", lambda _event: self._refresh_alternatives())
+        self.criteria_tree.bind("<Double-1>", lambda _event: self._edit_criterion())
+        criterion_buttons = ttk.Frame(criterion_frame)
+        criterion_buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(criterion_buttons, text="기준 추가", command=self._add_criterion).pack(side="left")
+        ttk.Button(criterion_buttons, text="수정", command=self._edit_criterion).pack(side="left", padx=4)
+        ttk.Button(criterion_buttons, text="삭제", command=self._delete_criterion).pack(side="left")
+
+        ttk.Label(
+            answer_frame,
+            text="기본 자동 판정에 아래 답안들을 추가 정답으로 인정합니다.\n새로 만든 기준은 등록된 유사답안으로 판정합니다.",
+        ).pack(anchor="w", pady=(0, 7))
+        self.answer_list = tk.Listbox(answer_frame, exportselection=False, activestyle="none")
+        self.answer_list.pack(fill="both", expand=True)
+        self.answer_list.bind("<Double-1>", lambda _event: self._edit_alternative())
+        answer_buttons = ttk.Frame(answer_frame)
+        answer_buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(answer_buttons, text="유사답안 추가", command=self._add_alternative).pack(side="left")
+        ttk.Button(answer_buttons, text="수정", command=self._edit_alternative).pack(side="left", padx=4)
+        ttk.Button(answer_buttons, text="삭제", command=self._delete_alternative).pack(side="left")
+
+        bottom = ttk.Frame(outer)
+        bottom.pack(fill="x", pady=(10, 0))
+        ttk.Button(bottom, text="전체 기본값 복원", command=self._reset_defaults).pack(side="left")
+        ttk.Button(bottom, text="취소", command=self.destroy).pack(side="right")
+        ttk.Button(bottom, text="설정 저장", command=self._save).pack(side="right", padx=6)
+
+    def _refresh_problem_list(self):
+        selected = self.problem_list.curselection() if hasattr(self, "problem_list") else ()
+        self.problem_list.delete(0, "end")
+        for number in range(1, 11):
+            self.problem_list.insert("end", self.rules[str(number)]["problem"])
+        if selected:
+            self.problem_list.selection_set(selected[0])
+
+    def _select_problem(self):
+        selected = self.problem_list.curselection()
+        if not selected:
+            return
+        self.current_number = selected[0] + 1
+        self.problem_var.set(self.rules[str(self.current_number)]["problem"])
+        self._refresh_criteria()
+
+    def _apply_problem_name(self):
+        if self.current_number is None:
+            return
+        value = self.problem_var.get().strip()
+        if not value:
+            messagebox.showwarning("문제 설명 확인", "문제 설명을 입력해 주세요.", parent=self)
+            return
+        self.rules[str(self.current_number)]["problem"] = value
+        index = self.current_number - 1
+        self.problem_list.delete(index)
+        self.problem_list.insert(index, value)
+        self.problem_list.selection_set(index)
+
+    def _current_criteria(self) -> list[dict]:
+        if self.current_number is None:
+            return []
+        return self.rules[str(self.current_number)]["criteria"]
+
+    def _selected_criterion(self) -> dict | None:
+        selected = self.criteria_tree.selection()
+        if not selected:
+            return None
+        criterion_id = selected[0]
+        return next((item for item in self._current_criteria() if item["id"] == criterion_id), None)
+
+    def _refresh_criteria(self, select_id: str | None = None):
+        self.criteria_tree.delete(*self.criteria_tree.get_children())
+        for item in self._current_criteria():
+            self.criteria_tree.insert(
+                "", "end", iid=item["id"],
+                values=(item["label"], format_points(float(item["points"]))),
+            )
+        children = self.criteria_tree.get_children()
+        target = select_id if select_id in children else (children[0] if children else None)
+        if target:
+            self.criteria_tree.selection_set(target)
+        self._refresh_alternatives()
+
+    def _add_criterion(self):
+        dialog = CriterionDialog(self, "채점기준 추가")
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        label, points = dialog.result
+        item = {
+            "id": f"custom-{uuid.uuid4().hex}", "label": label, "points": points,
+            "builtin_label": "", "alternatives": [],
+        }
+        self._current_criteria().append(item)
+        self._refresh_criteria(item["id"])
+
+    def _edit_criterion(self):
+        item = self._selected_criterion()
+        if not item:
+            return
+        dialog = CriterionDialog(self, "채점기준 수정", item["label"], item["points"])
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        item["label"], item["points"] = dialog.result
+        self._refresh_criteria(item["id"])
+
+    def _delete_criterion(self):
+        item = self._selected_criterion()
+        if not item:
+            return
+        if len(self._current_criteria()) <= 1:
+            messagebox.showwarning("삭제할 수 없음", "문제마다 채점기준이 한 개 이상 있어야 합니다.", parent=self)
+            return
+        if not messagebox.askyesno("채점기준 삭제", f"'{item['label']}' 기준과 유사답안을 삭제할까요?", parent=self):
+            return
+        self._current_criteria().remove(item)
+        self._refresh_criteria()
+
+    def _refresh_alternatives(self):
+        self.answer_list.delete(0, "end")
+        item = self._selected_criterion()
+        if not item:
+            return
+        for index, answer in enumerate(item.get("alternatives", []), 1):
+            preview = " ⏎ ".join(answer.splitlines())
+            self.answer_list.insert("end", f"{index}. {preview}")
+
+    def _add_alternative(self):
+        item = self._selected_criterion()
+        if not item:
+            messagebox.showwarning("채점기준 선택", "유사답안을 넣을 채점기준을 먼저 선택하세요.", parent=self)
+            return
+        dialog = AlternativeDialog(self)
+        self.wait_window(dialog)
+        if dialog.result:
+            item.setdefault("alternatives", []).append(dialog.result)
+            self._refresh_alternatives()
+            self.answer_list.selection_set("end")
+
+    def _edit_alternative(self):
+        item = self._selected_criterion()
+        selected = self.answer_list.curselection()
+        if not item or not selected:
+            return
+        index = selected[0]
+        dialog = AlternativeDialog(self, item["alternatives"][index])
+        self.wait_window(dialog)
+        if dialog.result:
+            item["alternatives"][index] = dialog.result
+            self._refresh_alternatives()
+            self.answer_list.selection_set(index)
+
+    def _delete_alternative(self):
+        item = self._selected_criterion()
+        selected = self.answer_list.curselection()
+        if not item or not selected:
+            return
+        index = selected[0]
+        if messagebox.askyesno("유사답안 삭제", "선택한 유사답안을 삭제할까요?", parent=self):
+            del item["alternatives"][index]
+            self._refresh_alternatives()
+
+    def _reset_defaults(self):
+        if not messagebox.askyesno(
+            "전체 기본값 복원", "모든 문제의 배점기준과 유사답안을 처음 상태로 되돌릴까요?", parent=self,
+        ):
+            return
+        self.rules = make_default_rules()
+        self.current_number = None
+        self._refresh_problem_list()
+        self.problem_list.selection_clear(0, "end")
+        self.problem_list.selection_set(0)
+        self._select_problem()
+
+    def _save(self):
+        self._apply_problem_name()
+        self.rules = normalize_rules(self.rules)
+        try:
+            save_rules(self.rules)
+        except OSError as exc:
+            messagebox.showerror("설정 저장 실패", str(exc), parent=self)
+            return
+        self.app.rules = copy.deepcopy(self.rules)
+        self.app.status.set(f"배점기준·유사답안 설정 저장 완료 (총 {format_points(total_max(self.rules))}점)")
+        self.destroy()
 
 
 class GraderApp(tk.Tk):
@@ -473,6 +982,7 @@ class GraderApp(tk.Tk):
         self.paper_path = tk.StringVar()
         self.students_dir = tk.StringVar()
         self.status = tk.StringVar(value="정답 파일과 시험지 하나를 선택하세요.")
+        self.rules = load_rules()
         self.results: list[StudentResult] = []
         self._build()
 
@@ -492,6 +1002,9 @@ class GraderApp(tk.Tk):
         actions.pack(fill="x", pady=10)
         ttk.Button(actions, text="폴더의 학생 답안 채점", command=self.choose_students).pack(side="left")
         ttk.Button(actions, text="엑셀 저장", command=self.save).pack(side="left", padx=8)
+        ttk.Button(
+            actions, text="배점기준·유사답안 설정", command=lambda: RulesEditor(self),
+        ).pack(side="left")
         ttk.Label(actions, textvariable=self.status).pack(side="right")
 
         self.tree = ttk.Treeview(
@@ -534,7 +1047,7 @@ class GraderApp(tk.Tk):
         if not paths:
             messagebox.showwarning("학생 답안 없음", "선택한 폴더에서 PC로 시작하는 .py 파일을 찾지 못했습니다.")
             return
-        self.results = [grade_student(path) for path in paths]
+        self.results = [grade_student(path, self.rules) for path in paths]
         self.tree.delete(*self.tree.get_children())
         for student in sorted(self.results, key=lambda item: item.student_id):
             scores = [next(q.earned for q in student.questions if q.form_number == i) for i in range(1, 11)]
@@ -555,7 +1068,7 @@ class GraderApp(tk.Tk):
         if not path:
             return
         try:
-            export_xlsx(self.results, path)
+            export_xlsx(self.results, path, self.rules)
         except Exception as exc:
             messagebox.showerror("저장 실패", str(exc))
             return
@@ -569,10 +1082,11 @@ def main():
     parser.add_argument("--json-output")
     args, _ = parser.parse_known_args()
     if args.students_dir and (args.output or args.json_output):
+        rules = load_rules()
         paths = sorted(Path(args.students_dir).glob("PC*.py"))
-        results = [grade_student(path) for path in paths]
+        results = [grade_student(path, rules) for path in paths]
         if args.output:
-            export_xlsx(results, args.output)
+            export_xlsx(results, args.output, rules)
         if args.json_output:
             payload = []
             for student in results:
