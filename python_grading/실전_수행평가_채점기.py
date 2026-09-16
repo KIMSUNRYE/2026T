@@ -58,6 +58,7 @@ def make_default_rules() -> dict[str, dict]:
                     "points": points,
                     "builtin_label": label,
                     "alternatives": [],
+                    "penalty_answers": [],
                 }
                 for index, (label, points) in enumerate(DEFAULT_CRITERIA[number], 1)
             ],
@@ -89,20 +90,45 @@ def normalize_rules(payload: object) -> dict[str, dict]:
                     continue
                 label = str(item.get("label", "")).strip()
                 try:
-                    points = float(item.get("points", 1))
+                    points = max(1, int(float(item.get("points", 1))))
                 except (TypeError, ValueError):
                     points = 1
-                if not label or points <= 0:
+                if not label:
                     continue
                 alternatives = item.get("alternatives", [])
                 if not isinstance(alternatives, list):
                     alternatives = []
+                penalty_answers = item.get("penalty_answers", [])
+                if not isinstance(penalty_answers, list):
+                    penalty_answers = []
+                normalized_penalties = []
+                for penalty in penalty_answers:
+                    if isinstance(penalty, str):
+                        pattern = penalty.strip()
+                        description = "등록된 감점답안"
+                        deduction = 1
+                    elif isinstance(penalty, dict):
+                        pattern = str(penalty.get("pattern", "")).strip()
+                        description = str(penalty.get("description", "")).strip()
+                        try:
+                            deduction = max(1, int(penalty.get("deduction", 1)))
+                        except (TypeError, ValueError):
+                            deduction = 1
+                    else:
+                        continue
+                    if pattern:
+                        normalized_penalties.append({
+                            "pattern": pattern,
+                            "description": description or "등록된 감점답안",
+                            "deduction": deduction,
+                        })
                 criteria.append({
                     "id": str(item.get("id") or f"custom-{number}-{index}-{uuid.uuid4().hex[:8]}"),
                     "label": label,
                     "points": points,
                     "builtin_label": str(item.get("builtin_label", "")).strip(),
                     "alternatives": [str(value).strip() for value in alternatives if str(value).strip()],
+                    "penalty_answers": normalized_penalties,
                 })
         normalized[key] = {
             "problem": str(source.get("problem") or defaults[key]["problem"]).strip(),
@@ -127,19 +153,19 @@ def save_rules(rules: dict[str, dict]) -> None:
     path.write_text(json.dumps(normalize_rules(rules), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def question_max(rules: dict[str, dict], canonical: int) -> float:
-    return sum(float(item.get("points", 0)) for item in rules[str(canonical)]["criteria"])
+def question_max(rules: dict[str, dict], canonical: int) -> int:
+    return sum(int(item.get("points", 0)) for item in rules[str(canonical)]["criteria"])
 
 
-def total_max(rules: dict[str, dict]) -> float:
+def total_max(rules: dict[str, dict]) -> int:
     return sum(question_max(rules, number) for number in range(1, 11))
 
 
 @dataclass
 class CriterionResult:
     label: str
-    earned: float
-    maximum: float
+    earned: int
+    maximum: int
     reason: str
 
 
@@ -150,11 +176,11 @@ class QuestionResult:
     criteria: list[CriterionResult] = field(default_factory=list)
 
     @property
-    def earned(self) -> float:
+    def earned(self) -> int:
         return sum(item.earned for item in self.criteria)
 
     @property
-    def maximum(self) -> float:
+    def maximum(self) -> int:
         return sum(item.maximum for item in self.criteria)
 
 
@@ -168,7 +194,7 @@ class StudentResult:
     notes: list[str] = field(default_factory=list)
 
     @property
-    def total(self) -> float:
+    def total(self) -> int:
         return sum(question.earned for question in self.questions)
 
 
@@ -346,8 +372,11 @@ def print_calls(nodes: list[ast.AST]) -> list[ast.Call]:
     ]
 
 
-def result(label: str, ok: bool, reason_ok: str, reason_bad: str, points: float = 1) -> CriterionResult:
-    return CriterionResult(label, points if ok else 0, points, reason_ok if ok else reason_bad)
+def result(label: str, ok: bool, reason_ok: str, reason_bad: str, points: int = 1) -> CriterionResult:
+    integer_points = int(points)
+    return CriterionResult(
+        label, integer_points if ok else 0, integer_points, reason_ok if ok else reason_bad,
+    )
 
 
 def grade_canonical(canonical: int, block: str) -> list[CriterionResult]:
@@ -517,28 +546,41 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
     graded: list[CriterionResult] = []
     for criterion in rules[str(canonical)]["criteria"]:
         label = str(criterion["label"])
-        points = float(criterion["points"])
+        points = int(criterion["points"])
         builtin = builtins.get(str(criterion.get("builtin_label", "")))
         builtin_ok = bool(builtin and builtin.earned >= builtin.maximum)
+        matched_penalties = [
+            penalty for penalty in criterion.get("penalty_answers", [])
+            if alternative_matches(block, str(penalty.get("pattern", "")))
+        ]
         matched_answer = next(
             (answer for answer in criterion.get("alternatives", []) if alternative_matches(block, answer)),
             None,
         )
-        ok = builtin_ok or matched_answer is not None
-        if builtin_ok:
+        if matched_penalties:
+            deduction = min(points, sum(int(item["deduction"]) for item in matched_penalties))
+            earned = points - deduction
+            descriptions = " / ".join(str(item["description"]) for item in matched_penalties)
+            reason = f"감점답안 적용(-{deduction}점): {descriptions}"
+        elif builtin_ok:
+            earned = points
             reason = builtin.reason
         elif matched_answer is not None:
+            earned = points
             preview = " ".join(matched_answer.split())
             if len(preview) > 55:
                 preview = preview[:52] + "..."
             reason = f"등록된 유사답안 인정: {preview}"
         elif builtin:
+            earned = 0
             reason = builtin.reason
         elif criterion.get("alternatives"):
+            earned = 0
             reason = "등록된 유사답안과 일치하지 않음"
         else:
+            earned = 0
             reason = "판정할 유사답안이 등록되지 않음"
-        graded.append(CriterionResult(label, points if ok else 0, points, reason))
+        graded.append(CriterionResult(label, earned, points, reason))
     return graded
 
 
@@ -589,8 +631,8 @@ def grade_student(path: str | Path, rules: dict[str, dict] | None = None) -> Stu
     return StudentResult(Path(path).name, student_id, name, exam_type, questions, notes)
 
 
-def format_points(value: float) -> str:
-    return str(int(value)) if float(value).is_integer() else str(value)
+def format_points(value: int) -> str:
+    return str(int(value))
 
 
 def export_xlsx(
@@ -600,7 +642,7 @@ def export_xlsx(
     rules = normalize_rules(rules) if rules is not None else load_rules()
     try:
         from openpyxl import Workbook
-        from openpyxl.formatting.rule import CellIsRule
+        from openpyxl.formatting.rule import CellIsRule, FormulaRule
         from openpyxl.styles import Alignment, Font, PatternFill
         from openpyxl.utils import get_column_letter
     except ImportError as exc:
@@ -663,19 +705,44 @@ def export_xlsx(
                     fill=PatternFill("solid", fgColor="FFF2CC"),
                 ),
             )
+
+    # Keep an invisible snapshot of the exported values. Conditional formatting on
+    # the two visible sheets compares each cell with this snapshot, so later manual
+    # edits are immediately marked without macros.
+    for exam_type in ("홀수형", "짝수형"):
+        sheet = workbook[exam_type]
+        baseline_name = f"_원본_{exam_type}"
+        baseline = workbook.create_sheet(baseline_name)
+        for row in range(1, 501):
+            for column in range(1, 17):
+                baseline.cell(row=row, column=column, value=sheet.cell(row=row, column=column).value)
+        baseline.sheet_state = "veryHidden"
+        original_ref = f'INDIRECT("\'{baseline_name}\'!"&ADDRESS(ROW(),COLUMN(),4))'
+        changed_formula = f'NOT(EXACT(A1&"",{original_ref}&""))'
+        sheet.conditional_formatting.add(
+            "A1:P500",
+            FormulaRule(
+                formula=[changed_formula],
+                font=Font(color="FFFF0000", bold=True),
+                fill=PatternFill("solid", fgColor="FFFFC7CE"),
+            ),
+        )
+    workbook.calculation.calcMode = "auto"
+    workbook.calculation.fullCalcOnLoad = True
+    workbook.calculation.forceFullCalc = True
     workbook.save(output_path)
 
 
 class CriterionDialog(tk.Toplevel):
-    def __init__(self, parent, title: str, label: str = "", points: float = 1):
+    def __init__(self, parent, title: str, label: str = "", points: int = 1):
         super().__init__(parent)
         self.title(title)
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
-        self.result: tuple[str, float] | None = None
+        self.result: tuple[str, int] | None = None
         self.label_var = tk.StringVar(value=label)
-        self.points_var = tk.StringVar(value=format_points(float(points)))
+        self.points_var = tk.StringVar(value=str(int(points)))
 
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -696,9 +763,9 @@ class CriterionDialog(tk.Toplevel):
     def _accept(self):
         label = self.label_var.get().strip()
         try:
-            points = float(self.points_var.get())
+            points = int(self.points_var.get())
         except ValueError:
-            messagebox.showwarning("배점 확인", "배점은 숫자로 입력해 주세요.", parent=self)
+            messagebox.showwarning("배점 확인", "배점은 정수로 입력해 주세요.", parent=self)
             return
         if not label:
             messagebox.showwarning("채점기준 확인", "채점기준을 입력해 주세요.", parent=self)
@@ -711,9 +778,10 @@ class CriterionDialog(tk.Toplevel):
 
 
 class AlternativeDialog(tk.Toplevel):
-    def __init__(self, parent, value: str = ""):
+    def __init__(self, parent, value: str = "", answer_kind: str = "유사답안"):
         super().__init__(parent)
-        self.title("유사답안 입력")
+        self.answer_kind = answer_kind
+        self.title(f"{answer_kind} 입력")
         self.geometry("680x360")
         self.minsize(520, 280)
         self.transient(parent)
@@ -724,7 +792,11 @@ class AlternativeDialog(tk.Toplevel):
         body.pack(fill="both", expand=True)
         ttk.Label(
             body,
-            text="이 채점기준에서 정답으로 인정할 코드 한 가지를 입력하세요.\n여러 줄 코드도 입력할 수 있으며, 유사답안은 하나씩 여러 개 등록할 수 있습니다.",
+            text=(
+                "이 채점기준에서 정답으로 인정할 코드 한 가지를 입력하세요."
+                if answer_kind == "유사답안"
+                else "이 채점기준에서 오답으로 처리할 코드 한 가지를 입력하세요."
+            ) + f"\n여러 줄 코드도 입력할 수 있으며, {answer_kind}은 하나씩 여러 개 등록할 수 있습니다.",
         ).pack(anchor="w", pady=(0, 8))
         self.text = tk.Text(body, wrap="none", undo=True, font=("Consolas", 11), height=10)
         self.text.pack(fill="both", expand=True)
@@ -739,9 +811,77 @@ class AlternativeDialog(tk.Toplevel):
     def _accept(self):
         value = self.text.get("1.0", "end-1c").strip()
         if not value:
-            messagebox.showwarning("유사답안 확인", "유사답안 코드를 입력해 주세요.", parent=self)
+            messagebox.showwarning(
+                f"{self.answer_kind} 확인", f"{self.answer_kind} 코드를 입력해 주세요.", parent=self,
+            )
             return
         self.result = value
+        self.destroy()
+
+
+class PenaltyDialog(tk.Toplevel):
+    def __init__(self, parent, value: dict | None = None):
+        super().__init__(parent)
+        value = value or {}
+        self.title("감점답안 입력")
+        self.geometry("720x570")
+        self.minsize(580, 480)
+        self.transient(parent)
+        self.grab_set()
+        self.result: dict | None = None
+        self.deduction_var = tk.StringVar(value=str(int(value.get("deduction", 1))))
+
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text="감점할 답안의 코드 형태와 세부 판정에 표시할 사유를 입력하세요.",
+        ).pack(anchor="w", pady=(0, 8))
+
+        ttk.Label(body, text="감점답안 코드 또는 답안 형태 (자동 판정에 사용)").pack(anchor="w")
+        self.pattern_text = tk.Text(body, wrap="none", undo=True, font=("Consolas", 11), height=8)
+        self.pattern_text.pack(fill="both", expand=True, pady=(3, 10))
+        self.pattern_text.insert("1.0", str(value.get("pattern", "")))
+
+        ttk.Label(body, text="감점 사유 (서술형, 엑셀 세부 판정에 표시)").pack(anchor="w")
+        self.description_text = tk.Text(body, wrap="word", undo=True, height=4)
+        self.description_text.pack(fill="x", pady=(3, 10))
+        self.description_text.insert("1.0", str(value.get("description", "")))
+
+        points_row = ttk.Frame(body)
+        points_row.pack(fill="x")
+        ttk.Label(points_row, text="감점 점수 (정수)").pack(side="left")
+        ttk.Entry(points_row, textvariable=self.deduction_var, width=10).pack(side="left", padx=8)
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(12, 0))
+        ttk.Button(buttons, text="취소", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="저장", command=self._accept).pack(side="right", padx=6)
+        self.pattern_text.focus_set()
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def _accept(self):
+        pattern = self.pattern_text.get("1.0", "end-1c").strip()
+        description = self.description_text.get("1.0", "end-1c").strip()
+        try:
+            deduction = int(self.deduction_var.get())
+        except ValueError:
+            messagebox.showwarning("감점 점수 확인", "감점 점수는 정수로 입력해 주세요.", parent=self)
+            return
+        if not pattern:
+            messagebox.showwarning("감점답안 확인", "자동으로 찾을 감점답안 형태를 입력해 주세요.", parent=self)
+            return
+        if not description:
+            messagebox.showwarning("감점 사유 확인", "엑셀에 표시할 감점 사유를 서술해 주세요.", parent=self)
+            return
+        if deduction <= 0:
+            messagebox.showwarning("감점 점수 확인", "감점 점수는 1 이상의 정수여야 합니다.", parent=self)
+            return
+        self.result = {
+            "pattern": pattern,
+            "description": description,
+            "deduction": deduction,
+        }
         self.destroy()
 
 
@@ -752,7 +892,7 @@ class RulesEditor(tk.Toplevel):
         self.rules = copy.deepcopy(app.rules)
         self.current_number: int | None = None
         self.problem_var = tk.StringVar()
-        self.title("문제별 배점기준·유사답안 설정")
+        self.title("문제별 배점기준·유사답안·감점답안 설정")
         self.geometry("1180x680")
         self.minsize(980, 560)
         self.transient(app)
@@ -766,7 +906,7 @@ class RulesEditor(tk.Toplevel):
         outer.pack(fill="both", expand=True)
         ttk.Label(
             outer,
-            text="문제를 선택한 뒤 채점기준을 여러 개 만들고, 각 기준마다 인정할 유사답안을 여러 개 등록할 수 있습니다.",
+            text="문제를 선택한 뒤 채점기준을 만들고, 기준마다 유사답안과 감점답안을 여러 개 등록할 수 있습니다.",
         ).pack(anchor="w", pady=(0, 10))
 
         panes = ttk.Panedwindow(outer, orient="horizontal")
@@ -774,7 +914,7 @@ class RulesEditor(tk.Toplevel):
 
         problem_frame = ttk.LabelFrame(panes, text="문제 (문제번호가 아닌 내용으로 선택)", padding=8)
         criterion_frame = ttk.LabelFrame(panes, text="문제별 배점기준", padding=8)
-        answer_frame = ttk.LabelFrame(panes, text="선택한 기준의 유사답안", padding=8)
+        answer_frame = ttk.LabelFrame(panes, text="선택한 기준의 답안 판정", padding=8)
         panes.add(problem_frame, weight=3)
         panes.add(criterion_frame, weight=4)
         panes.add(answer_frame, weight=5)
@@ -795,7 +935,7 @@ class RulesEditor(tk.Toplevel):
         self.criteria_tree.column("label", width=225, anchor="w")
         self.criteria_tree.column("points", width=55, anchor="center", stretch=False)
         self.criteria_tree.pack(fill="both", expand=True)
-        self.criteria_tree.bind("<<TreeviewSelect>>", lambda _event: self._refresh_alternatives())
+        self.criteria_tree.bind("<<TreeviewSelect>>", lambda _event: self._refresh_answer_lists())
         self.criteria_tree.bind("<Double-1>", lambda _event: self._edit_criterion())
         criterion_buttons = ttk.Frame(criterion_frame)
         criterion_buttons.pack(fill="x", pady=(8, 0))
@@ -805,16 +945,33 @@ class RulesEditor(tk.Toplevel):
 
         ttk.Label(
             answer_frame,
-            text="기본 자동 판정에 아래 답안들을 추가 정답으로 인정합니다.\n새로 만든 기준은 등록된 유사답안으로 판정합니다.",
+            text="감점답안이 먼저 적용됩니다. 감점답안이 아니면 유사답안 또는 기본 자동 판정으로 채점합니다.",
         ).pack(anchor="w", pady=(0, 7))
-        self.answer_list = tk.Listbox(answer_frame, exportselection=False, activestyle="none")
+
+        answer_tabs = ttk.Notebook(answer_frame)
+        answer_tabs.pack(fill="both", expand=True)
+        accepted_tab = ttk.Frame(answer_tabs, padding=8)
+        penalty_tab = ttk.Frame(answer_tabs, padding=8)
+        answer_tabs.add(accepted_tab, text="유사답안 (정답 인정)")
+        answer_tabs.add(penalty_tab, text="감점답안 (부분점수)")
+
+        self.answer_list = tk.Listbox(accepted_tab, exportselection=False, activestyle="none")
         self.answer_list.pack(fill="both", expand=True)
         self.answer_list.bind("<Double-1>", lambda _event: self._edit_alternative())
-        answer_buttons = ttk.Frame(answer_frame)
+        answer_buttons = ttk.Frame(accepted_tab)
         answer_buttons.pack(fill="x", pady=(8, 0))
         ttk.Button(answer_buttons, text="유사답안 추가", command=self._add_alternative).pack(side="left")
         ttk.Button(answer_buttons, text="수정", command=self._edit_alternative).pack(side="left", padx=4)
         ttk.Button(answer_buttons, text="삭제", command=self._delete_alternative).pack(side="left")
+
+        self.penalty_list = tk.Listbox(penalty_tab, exportselection=False, activestyle="none")
+        self.penalty_list.pack(fill="both", expand=True)
+        self.penalty_list.bind("<Double-1>", lambda _event: self._edit_penalty_answer())
+        penalty_buttons = ttk.Frame(penalty_tab)
+        penalty_buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(penalty_buttons, text="감점답안 추가", command=self._add_penalty_answer).pack(side="left")
+        ttk.Button(penalty_buttons, text="수정", command=self._edit_penalty_answer).pack(side="left", padx=4)
+        ttk.Button(penalty_buttons, text="삭제", command=self._delete_penalty_answer).pack(side="left")
 
         bottom = ttk.Frame(outer)
         bottom.pack(fill="x", pady=(10, 0))
@@ -868,13 +1025,13 @@ class RulesEditor(tk.Toplevel):
         for item in self._current_criteria():
             self.criteria_tree.insert(
                 "", "end", iid=item["id"],
-                values=(item["label"], format_points(float(item["points"]))),
+                values=(item["label"], int(item["points"])),
             )
         children = self.criteria_tree.get_children()
         target = select_id if select_id in children else (children[0] if children else None)
         if target:
             self.criteria_tree.selection_set(target)
-        self._refresh_alternatives()
+        self._refresh_answer_lists()
 
     def _add_criterion(self):
         dialog = CriterionDialog(self, "채점기준 추가")
@@ -884,7 +1041,7 @@ class RulesEditor(tk.Toplevel):
         label, points = dialog.result
         item = {
             "id": f"custom-{uuid.uuid4().hex}", "label": label, "points": points,
-            "builtin_label": "", "alternatives": [],
+            "builtin_label": "", "alternatives": [], "penalty_answers": [],
         }
         self._current_criteria().append(item)
         self._refresh_criteria(item["id"])
@@ -907,7 +1064,9 @@ class RulesEditor(tk.Toplevel):
         if len(self._current_criteria()) <= 1:
             messagebox.showwarning("삭제할 수 없음", "문제마다 채점기준이 한 개 이상 있어야 합니다.", parent=self)
             return
-        if not messagebox.askyesno("채점기준 삭제", f"'{item['label']}' 기준과 유사답안을 삭제할까요?", parent=self):
+        if not messagebox.askyesno(
+            "채점기준 삭제", f"'{item['label']}' 기준과 등록된 모든 답안을 삭제할까요?", parent=self,
+        ):
             return
         self._current_criteria().remove(item)
         self._refresh_criteria()
@@ -920,6 +1079,22 @@ class RulesEditor(tk.Toplevel):
         for index, answer in enumerate(item.get("alternatives", []), 1):
             preview = " ⏎ ".join(answer.splitlines())
             self.answer_list.insert("end", f"{index}. {preview}")
+
+    def _refresh_penalty_answers(self):
+        self.penalty_list.delete(0, "end")
+        item = self._selected_criterion()
+        if not item:
+            return
+        for index, penalty in enumerate(item.get("penalty_answers", []), 1):
+            pattern = " ⏎ ".join(str(penalty["pattern"]).splitlines())
+            description = " ".join(str(penalty["description"]).splitlines())
+            self.penalty_list.insert(
+                "end", f"{index}. -{int(penalty['deduction'])}점 | {description} | {pattern}",
+            )
+
+    def _refresh_answer_lists(self):
+        self._refresh_alternatives()
+        self._refresh_penalty_answers()
 
     def _add_alternative(self):
         item = self._selected_criterion()
@@ -956,9 +1131,44 @@ class RulesEditor(tk.Toplevel):
             del item["alternatives"][index]
             self._refresh_alternatives()
 
+    def _add_penalty_answer(self):
+        item = self._selected_criterion()
+        if not item:
+            messagebox.showwarning("채점기준 선택", "감점답안을 넣을 채점기준을 먼저 선택하세요.", parent=self)
+            return
+        dialog = PenaltyDialog(self)
+        self.wait_window(dialog)
+        if dialog.result:
+            item.setdefault("penalty_answers", []).append(dialog.result)
+            self._refresh_penalty_answers()
+            self.penalty_list.selection_set("end")
+
+    def _edit_penalty_answer(self):
+        item = self._selected_criterion()
+        selected = self.penalty_list.curselection()
+        if not item or not selected:
+            return
+        index = selected[0]
+        dialog = PenaltyDialog(self, item["penalty_answers"][index])
+        self.wait_window(dialog)
+        if dialog.result:
+            item["penalty_answers"][index] = dialog.result
+            self._refresh_penalty_answers()
+            self.penalty_list.selection_set(index)
+
+    def _delete_penalty_answer(self):
+        item = self._selected_criterion()
+        selected = self.penalty_list.curselection()
+        if not item or not selected:
+            return
+        index = selected[0]
+        if messagebox.askyesno("감점답안 삭제", "선택한 감점답안을 삭제할까요?", parent=self):
+            del item["penalty_answers"][index]
+            self._refresh_penalty_answers()
+
     def _reset_defaults(self):
         if not messagebox.askyesno(
-            "전체 기본값 복원", "모든 문제의 배점기준과 유사답안을 처음 상태로 되돌릴까요?", parent=self,
+            "전체 기본값 복원", "모든 배점기준, 유사답안, 감점답안을 처음 상태로 되돌릴까요?", parent=self,
         ):
             return
         self.rules = make_default_rules()
@@ -977,7 +1187,9 @@ class RulesEditor(tk.Toplevel):
             messagebox.showerror("설정 저장 실패", str(exc), parent=self)
             return
         self.app.rules = copy.deepcopy(self.rules)
-        self.app.status.set(f"배점기준·유사답안 설정 저장 완료 (총 {format_points(total_max(self.rules))}점)")
+        self.app.status.set(
+            f"배점기준·유사답안·감점답안 설정 저장 완료 (총 {total_max(self.rules)}점)"
+        )
         self.destroy()
 
 
@@ -1012,7 +1224,7 @@ class GraderApp(tk.Tk):
         ttk.Button(actions, text="폴더의 학생 답안 채점", command=self.choose_students).pack(side="left")
         ttk.Button(actions, text="엑셀 저장", command=self.save).pack(side="left", padx=8)
         ttk.Button(
-            actions, text="배점기준·유사답안 설정", command=lambda: RulesEditor(self),
+            actions, text="배점기준·유사답안·감점답안 설정", command=lambda: RulesEditor(self),
         ).pack(side="left")
         ttk.Label(actions, textvariable=self.status).pack(side="right")
 
