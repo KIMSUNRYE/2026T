@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
@@ -226,16 +227,47 @@ def split_code_comment(line: str) -> str:
     return line
 
 
+def commented_code_candidate(line: str) -> str | None:
+    """Restore one leading comment marker only when its content looks like Python."""
+    match = re.match(r"^(\s*)#+ ?(.*)$", line)
+    if not match:
+        return None
+    before_hash, content = match.groups()
+    if not content.strip() or "[문제" in content:
+        return None
+    candidate = before_hash + content
+    stripped = candidate.strip()
+    try:
+        ast.parse(stripped)
+        return candidate
+    except SyntaxError:
+        pass
+
+    # Compound statement headers need a temporary body to be parsed in isolation.
+    if stripped.endswith(":"):
+        try:
+            if re.match(r"^(elif\b|else\s*:|except\b|finally\s*:|case\b)", stripped):
+                return candidate
+            ast.parse(stripped + "\n    pass")
+            return candidate
+        except SyntaxError:
+            pass
+    return None
+
+
 def active_code(block: str) -> str:
     lines = []
     for line in block.splitlines():
         if line.lstrip().startswith("#"):
+            restored = commented_code_candidate(line)
+            if restored is not None:
+                lines.append(restored.rstrip())
             continue
         code = split_code_comment(line).strip()
         if not code or "[문제" in code:
             continue
         lines.append(code)
-    return "\n".join(lines)
+    return textwrap.dedent("\n".join(lines))
 
 
 def extract_sections(text: str) -> dict[int, str]:
@@ -326,6 +358,10 @@ def identity_from_filename(path: str | Path) -> tuple[str, str, bool]:
 
 
 def parse_nodes(code: str) -> list[ast.AST]:
+    try:
+        return list(ast.parse(code).body)
+    except SyntaxError:
+        pass
     nodes: list[ast.AST] = []
     for line in code.splitlines():
         try:
