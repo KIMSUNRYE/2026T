@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
+import difflib
+import hashlib
 import json
 import os
 import re
@@ -58,6 +60,7 @@ def make_default_rules() -> dict[str, dict]:
                     "label": label,
                     "points": points,
                     "builtin_label": label,
+                    "reference_answer": "",
                     "alternatives": [],
                     "penalty_answers": [],
                 }
@@ -68,18 +71,20 @@ def make_default_rules() -> dict[str, dict]:
     }
 
 
-def rules_file_path() -> Path:
+def rules_file_path(assessment_id: str = "legacy") -> Path:
     base = Path(os.environ.get("APPDATA", Path.home())) / "PythonGrading"
-    return base / "grading_rules.json"
+    if assessment_id == "legacy":
+        return base / "grading_rules.json"
+    return base / f"grading_rules_{assessment_id}.json"
 
 
-def normalize_rules(payload: object) -> dict[str, dict]:
-    defaults = make_default_rules()
+def normalize_rules(payload: object, defaults: dict[str, dict] | None = None) -> dict[str, dict]:
+    defaults = copy.deepcopy(defaults or make_default_rules())
     if not isinstance(payload, dict):
         return defaults
     normalized: dict[str, dict] = {}
-    for number in range(1, 11):
-        key = str(number)
+    for key in sorted(defaults, key=lambda value: int(value)):
+        number = int(key)
         source = payload.get(key, {})
         if not isinstance(source, dict):
             source = {}
@@ -128,6 +133,7 @@ def normalize_rules(payload: object) -> dict[str, dict]:
                     "label": label,
                     "points": points,
                     "builtin_label": str(item.get("builtin_label", "")).strip(),
+                    "reference_answer": str(item.get("reference_answer", "")).strip(),
                     "alternatives": [str(value).strip() for value in alternatives if str(value).strip()],
                     "penalty_answers": normalized_penalties,
                 })
@@ -138,20 +144,28 @@ def normalize_rules(payload: object) -> dict[str, dict]:
     return normalized
 
 
-def load_rules() -> dict[str, dict]:
-    path = rules_file_path()
+def load_rules(
+    assessment_id: str = "legacy", defaults: dict[str, dict] | None = None,
+) -> dict[str, dict]:
+    defaults = defaults or make_default_rules()
+    path = rules_file_path(assessment_id)
     if not path.exists():
-        return make_default_rules()
+        return copy.deepcopy(defaults)
     try:
-        return normalize_rules(json.loads(path.read_text(encoding="utf-8")))
+        return normalize_rules(json.loads(path.read_text(encoding="utf-8")), defaults)
     except (OSError, ValueError):
-        return make_default_rules()
+        return copy.deepcopy(defaults)
 
 
-def save_rules(rules: dict[str, dict]) -> None:
-    path = rules_file_path()
+def save_rules(
+    rules: dict[str, dict], assessment_id: str = "legacy",
+    defaults: dict[str, dict] | None = None,
+) -> None:
+    path = rules_file_path(assessment_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(normalize_rules(rules), ensure_ascii=False, indent=2), encoding="utf-8")
+    path.write_text(
+        json.dumps(normalize_rules(rules, defaults), ensure_ascii=False, indent=2), encoding="utf-8",
+    )
 
 
 def question_max(rules: dict[str, dict], canonical: int) -> int:
@@ -159,7 +173,7 @@ def question_max(rules: dict[str, dict], canonical: int) -> int:
 
 
 def total_max(rules: dict[str, dict]) -> int:
-    return sum(question_max(rules, number) for number in range(1, 11))
+    return sum(question_max(rules, int(number)) for number in rules)
 
 
 @dataclass
@@ -199,6 +213,21 @@ class StudentResult:
         return sum(question.earned for question in self.questions)
 
 
+@dataclass
+class AssessmentSpec:
+    assessment_id: str
+    mode: str
+    question_ids: list[int]
+    default_rules: dict[str, dict]
+    answer_units: dict[int, str]
+    reference_prompts: dict[int, str]
+    selected_type: str
+
+    @property
+    def question_count(self) -> int:
+        return len(self.question_ids)
+
+
 def read_text(path: str | Path) -> str:
     raw = Path(path).read_bytes()
     for encoding in ("utf-8-sig", "cp949", "utf-8"):
@@ -207,6 +236,199 @@ def read_text(path: str | Path) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+PROMPT_MARKER = re.compile(
+    r"(?m)^[ \t]*#+[ \t]*(\d+)\.[ \t]*(?:\((\d+)점\))?[ \t]*(.*)$"
+)
+
+
+def extract_question_units(text: str) -> dict[int, str]:
+    matches = list(PROMPT_MARKER.finditer(text))
+    if not matches:
+        return extract_sections(text)
+    units: dict[int, str] = {}
+    for index, match in enumerate(matches):
+        number = int(match.group(1))
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        units[number] = text[match.start():end]
+    return units
+
+
+def question_prompt(unit: str) -> str:
+    match = PROMPT_MARKER.search(unit)
+    if not match:
+        return ""
+    return re.sub(r"\s+", " ", match.group(3)).strip()
+
+
+def split_code_and_comment(line: str) -> tuple[str, str]:
+    quote = None
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote:
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#":
+            return line[:index].rstrip(), line[index + 1:].strip()
+    return line.rstrip(), ""
+
+
+def criteria_from_answer_unit(number: int, unit: str) -> list[dict]:
+    criteria: list[dict] = []
+    labels_seen: Counter[str] = Counter()
+    for raw_line in unit.splitlines():
+        candidate = raw_line
+        if raw_line.lstrip().startswith("#"):
+            candidate = commented_code_candidate(raw_line) or ""
+        code, comment = split_code_and_comment(candidate)
+        code = code.strip()
+        if not code or "[문제" in code or not re.search(r"\d+\s*점", comment):
+            continue
+        point_segments = [
+            segment.strip() for segment in re.split(r"[,，]", comment)
+            if re.search(r"\d+\s*점", segment)
+        ]
+        if not point_segments:
+            point_segments = [comment]
+        for segment in point_segments:
+            point_match = re.search(r"(\d+)\s*점", segment)
+            if not point_match:
+                continue
+            points = int(point_match.group(1))
+            label = re.sub(r"\d+\s*점.*$", "", segment).strip(" ():-")
+            label = label or "정답 코드"
+            labels_seen[label] += 1
+            display_label = label
+            if labels_seen[label] > 1:
+                display_label = f"{label} {labels_seen[label]}"
+            criteria.append({
+                "id": f"reference-{number}-{len(criteria) + 1}",
+                "label": display_label,
+                "points": points,
+                "builtin_label": "",
+                "reference_answer": code,
+                "alternatives": [],
+                "penalty_answers": [],
+            })
+    return criteria
+
+
+def build_assessment_spec(answer_path: str | Path, paper_path: str | Path) -> AssessmentSpec:
+    answer_text = read_text(answer_path)
+    paper_text = read_text(paper_path)
+    answer_units = extract_question_units(answer_text)
+    paper_units = extract_question_units(paper_text)
+    if not answer_units:
+        raise ValueError("정답 파일에서 '[문제 N]' 또는 번호가 붙은 문제를 찾지 못했습니다.")
+    question_ids = sorted(answer_units)
+    digest = hashlib.sha256(
+        (Path(answer_path).name + "\n" + answer_text + "\n" + paper_text).encode("utf-8")
+    ).hexdigest()[:16]
+    legacy = len(question_ids) == 10 and "fahrenheit" in answer_text and "population" in answer_text
+    if legacy:
+        defaults = make_default_rules()
+        mode = "legacy"
+    else:
+        defaults = {}
+        for number in question_ids:
+            prompt = question_prompt(answer_units[number]) or f"문제 {number}"
+            criteria = criteria_from_answer_unit(number, answer_units[number])
+            if not criteria:
+                raise ValueError(f"정답 파일의 {number}번 문제에서 'N점' 채점 주석을 찾지 못했습니다.")
+            defaults[str(number)] = {"problem": prompt, "criteria": criteria}
+        mode = "reference"
+    prompts = {
+        number: question_prompt(answer_units[number])
+        or question_prompt(paper_units.get(number, ""))
+        or defaults[str(number)]["problem"]
+        for number in question_ids
+    }
+    selected_type = detect_type(answer_path, answer_text, extract_sections(answer_text))
+    return AssessmentSpec(
+        digest, mode, question_ids, defaults, answer_units, prompts, selected_type,
+    )
+
+
+def normalize_prompt(value: str) -> str:
+    return re.sub(r"[^0-9A-Za-z가-힣]+", "", value).lower()
+
+
+def match_reference_question(unit: str, assessment: AssessmentSpec, fallback: int) -> int:
+    prompt = normalize_prompt(question_prompt(unit))
+    if prompt:
+        scored = []
+        for number, reference in assessment.reference_prompts.items():
+            reference_prompt = normalize_prompt(reference)
+            ratio = difflib.SequenceMatcher(None, prompt, reference_prompt).ratio()
+            scored.append((ratio, number))
+        best_ratio, best_number = max(scored)
+        if best_ratio >= 0.55:
+            return best_number
+
+    identifiers = set(re.findall(r"\b[A-Za-z_]\w*\b", active_code(unit)))
+    best_score = 0.0
+    best_number = fallback if fallback in assessment.question_ids else assessment.question_ids[0]
+    for number, reference_unit in assessment.answer_units.items():
+        reference_ids = set(re.findall(r"\b[A-Za-z_]\w*\b", active_code(reference_unit)))
+        if not identifiers or not reference_ids:
+            continue
+        score = len(identifiers & reference_ids) / len(identifiers | reference_ids)
+        if score > best_score:
+            best_score = score
+            best_number = number
+    return best_number
+
+
+def infer_form_mappings(
+    paths: list[Path], assessment: AssessmentSpec,
+) -> dict[str, dict[int, int]]:
+    votes: dict[str, dict[int, Counter[int]]] = {}
+    for path in paths:
+        text = read_text(path)
+        sections = extract_question_units(text)
+        exam_type = detect_type(path, text, extract_sections(text))
+        if exam_type == "유형 미확인":
+            continue
+        type_votes = votes.setdefault(exam_type, {})
+        for form_no, unit in sections.items():
+            if not 1 <= form_no <= assessment.question_count:
+                continue
+            canonical = match_reference_question(unit, assessment, form_no)
+            type_votes.setdefault(form_no, Counter())[canonical] += 1
+    mappings: dict[str, dict[int, int]] = {}
+    for exam_type, positions in votes.items():
+        mappings[exam_type] = {
+            form_no: counter.most_common(1)[0][0]
+            for form_no, counter in positions.items() if counter
+        }
+    return mappings
+
+
+def infer_type_from_mapping(
+    sections: dict[int, str], assessment: AssessmentSpec,
+    mappings: dict[str, dict[int, int]],
+) -> str:
+    observed = {
+        form_no: match_reference_question(unit, assessment, form_no)
+        for form_no, unit in sections.items()
+        if 1 <= form_no <= assessment.question_count
+    }
+    scored = []
+    for exam_type, mapping in mappings.items():
+        comparable = [number for number in observed if number in mapping]
+        score = sum(observed[number] == mapping[number] for number in comparable)
+        scored.append((score, len(comparable), exam_type))
+    if not scored:
+        return "유형 미확인"
+    score, comparable_count, exam_type = max(scored)
+    return exam_type if comparable_count and score >= max(2, comparable_count // 2) else "유형 미확인"
 
 
 def split_code_comment(line: str) -> str:
@@ -311,6 +533,9 @@ def identify_canonical_question(block: str) -> int | None:
 
 def detect_type(path: str | Path, text: str, sections: dict[int, str]) -> str:
     name = Path(path).name
+    form_match = re.search(r"\(([AB])형\)", name, re.IGNORECASE)
+    if form_match:
+        return f"{form_match.group(1).upper()}형"
     if re.search(r"(?:_|\))홀(?:[_.)]|$)", name) or re.search(r"홀수형", name):
         return "홀수형"
     if re.search(r"(?:_|\))짝(?:[_.)]|$)", name) or re.search(r"짝수형", name):
@@ -585,6 +810,8 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
         points = int(criterion["points"])
         builtin = builtins.get(str(criterion.get("builtin_label", "")))
         builtin_ok = bool(builtin and builtin.earned >= builtin.maximum)
+        reference_answer = str(criterion.get("reference_answer", "")).strip()
+        reference_ok = bool(reference_answer and alternative_matches(block, reference_answer))
         matched_penalties = [
             penalty for penalty in criterion.get("penalty_answers", [])
             if alternative_matches(block, str(penalty.get("pattern", "")))
@@ -598,9 +825,9 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
             earned = points - deduction
             descriptions = " / ".join(str(item["description"]) for item in matched_penalties)
             reason = f"감점답안 적용(-{deduction}점): {descriptions}"
-        elif builtin_ok:
+        elif builtin_ok or reference_ok:
             earned = points
-            reason = builtin.reason
+            reason = builtin.reason if builtin_ok and builtin else "정답지 기준 코드와 일치"
         elif matched_answer is not None:
             earned = points
             preview = " ".join(matched_answer.split())
@@ -610,6 +837,9 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
         elif builtin:
             earned = 0
             reason = builtin.reason
+        elif reference_answer:
+            earned = 0
+            reason = "정답지 기준 코드와 일치하지 않음"
         elif criterion.get("alternatives"):
             earned = 0
             reason = "등록된 유사답안과 일치하지 않음"
@@ -620,7 +850,65 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
     return graded
 
 
-def grade_student(path: str | Path, rules: dict[str, dict] | None = None) -> StudentResult:
+def grade_student_reference(
+    path: str | Path, assessment: AssessmentSpec, rules: dict[str, dict],
+    form_mappings: dict[str, dict[int, int]] | None = None,
+) -> StudentResult:
+    text = read_text(path)
+    student_id, name, identity_repaired = identity_from_filename(path)
+    sections = extract_question_units(text)
+    exam_type = detect_type(path, text, extract_sections(text))
+    form_mappings = form_mappings or {}
+    if exam_type == "유형 미확인":
+        exam_type = infer_type_from_mapping(sections, assessment, form_mappings)
+    form_mapping = form_mappings.get(exam_type, {})
+    questions: list[QuestionResult] = []
+    notes: list[str] = []
+    if identity_repaired:
+        notes.append("파일명에서 학번 자동 보정")
+
+    transcript = text.lstrip().startswith("Python ") or "========================================= RESTART:" in text
+    for form_no in range(1, assessment.question_count + 1):
+        block = sections.get(form_no, "")
+        canonical = form_mapping.get(form_no)
+        if canonical is None:
+            canonical = match_reference_question(block, assessment, form_no) if block else (
+                form_no if form_no in assessment.question_ids else assessment.question_ids[0]
+            )
+        if transcript:
+            criteria = [CriterionResult(
+                "소스 코드", 0, question_max(rules, canonical), "파이썬 소스가 아닌 실행 기록",
+            )]
+        elif not block:
+            criteria = grade_with_rules(canonical, "", rules)
+            for item in criteria:
+                item.reason = "문항을 찾지 못함"
+        else:
+            criteria = grade_with_rules(canonical, block, rules)
+            if not active_code(block):
+                for item in criteria:
+                    item.reason = "문항 전체가 미작성"
+        questions.append(QuestionResult(form_no, canonical, criteria))
+
+    if transcript:
+        notes.append("소스가 아닌 IDLE 실행 기록이 제출됨")
+    if exam_type == "유형 미확인":
+        notes.append("A형·B형을 파일명에서 확인하지 못함")
+    if len(sections) < assessment.question_count:
+        notes.append(f"문항 표식 {len(sections)}/{assessment.question_count}개 확인")
+    return StudentResult(Path(path).name, student_id, name, exam_type, questions, notes)
+
+
+def grade_student(
+    path: str | Path, rules: dict[str, dict] | None = None,
+    assessment: AssessmentSpec | None = None,
+    form_mappings: dict[str, dict[int, int]] | None = None,
+) -> StudentResult:
+    if assessment is not None and assessment.mode == "reference":
+        normalized = normalize_rules(rules, assessment.default_rules) if rules is not None else load_rules(
+            assessment.assessment_id, assessment.default_rules,
+        )
+        return grade_student_reference(path, assessment, normalized, form_mappings)
     rules = normalize_rules(rules) if rules is not None else load_rules()
     text = read_text(path)
     student_id, name, identity_repaired = identity_from_filename(path)
@@ -675,7 +963,7 @@ def export_xlsx(
     results: list[StudentResult], output_path: str | Path,
     rules: dict[str, dict] | None = None,
 ) -> None:
-    rules = normalize_rules(rules) if rules is not None else load_rules()
+    rules = rules if rules is not None else load_rules()
     try:
         from openpyxl import Workbook
         from openpyxl.formatting.rule import CellIsRule, FormulaRule
@@ -686,14 +974,29 @@ def export_xlsx(
 
     workbook = Workbook()
     workbook.remove(workbook.active)
-    for exam_type in ("홀수형", "짝수형"):
+    preferred_types = {"A형": 0, "B형": 1, "홀수형": 2, "짝수형": 3, "유형 미확인": 9}
+    exam_types = sorted(
+        {student.exam_type for student in results},
+        key=lambda value: (preferred_types.get(value, 8), value),
+    )
+    if not exam_types:
+        exam_types = ["채점결과"]
+    question_count = max((len(student.questions) for student in results), default=len(rules))
+    visible_layouts: list[tuple[str, int]] = []
+
+    for exam_type in exam_types:
         sheet = workbook.create_sheet(exam_type)
         members = sorted((row for row in results if row.exam_type == exam_type), key=lambda row: row.student_id)
         headers = ["학번", "이름", "파일명"]
-        headers += [
-            f"{number}번\n({format_points(question_max(rules, FORM_TO_CANONICAL[exam_type][number]))}점)"
-            for number in range(1, 11)
-        ]
+        for number in range(1, question_count + 1):
+            maximum = max(
+                (
+                    question.maximum for student in members for question in student.questions
+                    if question.form_number == number
+                ),
+                default=0,
+            )
+            headers.append(f"{number}번\n({maximum}점)")
         headers += ["총점", "확인사항", "세부 판정"]
         sheet.append(headers)
         for student in members:
@@ -712,14 +1015,19 @@ def export_xlsx(
             notes = "; ".join(student.notes)
             sheet.append([
                 student.student_id, student.name, student.filename,
-                *[scores.get(number, 0) for number in range(1, 11)],
+                *[int(scores.get(number, 0)) for number in range(1, question_count + 1)],
                 student.total, notes, details,
             ])
             visible_lines = max(1, details.count("\n") + 1, notes.count("\n") + 1)
             sheet.row_dimensions[sheet.max_row].height = max(18, visible_lines * 16)
 
         sheet.freeze_panes = "D2"
-        sheet.auto_filter.ref = f"A1:P{max(1, sheet.max_row)}"
+        total_column = 3 + question_count + 1
+        notes_column = total_column + 1
+        details_column = total_column + 2
+        last_column_letter = get_column_letter(details_column)
+        total_column_letter = get_column_letter(total_column)
+        sheet.auto_filter.ref = f"A1:{last_column_letter}{max(1, sheet.max_row)}"
         sheet.sheet_view.showGridLines = False
         dark = PatternFill("solid", fgColor="1F4E78")
         for cell in sheet[1]:
@@ -727,36 +1035,38 @@ def export_xlsx(
             cell.font = Font(color="FFFFFF", bold=True)
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         sheet.row_dimensions[1].height = 34
-        widths = [12, 12, 38] + [10] * 10 + [10, 28, 75]
+        widths = [12, 12, 38] + [10] * question_count + [10, 28, 75]
         for index, width in enumerate(widths, 1):
             sheet.column_dimensions[get_column_letter(index)].width = width
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
-                cell.alignment = Alignment(vertical="top", wrap_text=cell.column >= 15)
+                cell.alignment = Alignment(vertical="top", wrap_text=cell.column >= notes_column)
         if sheet.max_row >= 2:
+            maximum_total = max((sum(question.maximum for question in member.questions) for member in members), default=0)
             sheet.conditional_formatting.add(
-                f"N2:N{sheet.max_row}",
+                f"{total_column_letter}2:{total_column_letter}{sheet.max_row}",
                 CellIsRule(
-                    operator="lessThan", formula=[format_points(total_max(rules))],
+                    operator="lessThan", formula=[str(maximum_total)],
                     fill=PatternFill("solid", fgColor="FFF2CC"),
                 ),
             )
+        visible_layouts.append((exam_type, details_column))
 
     # Keep an invisible snapshot of the exported values. Conditional formatting on
     # the two visible sheets compares each cell with this snapshot, so later manual
     # edits are immediately marked without macros.
-    for exam_type in ("홀수형", "짝수형"):
+    for exam_type, last_column in visible_layouts:
         sheet = workbook[exam_type]
         baseline_name = f"_원본_{exam_type}"
         baseline = workbook.create_sheet(baseline_name)
         for row in range(1, 501):
-            for column in range(1, 17):
+            for column in range(1, last_column + 1):
                 baseline.cell(row=row, column=column, value=sheet.cell(row=row, column=column).value)
         baseline.sheet_state = "veryHidden"
         original_ref = f'INDIRECT("\'{baseline_name}\'!"&ADDRESS(ROW(),COLUMN(),4))'
         changed_formula = f'NOT(EXACT(A1&"",{original_ref}&""))'
         sheet.conditional_formatting.add(
-            "A1:P500",
+            f"A1:{get_column_letter(last_column)}500",
             FormulaRule(
                 formula=[changed_formula],
                 font=Font(color="FFFF0000", bold=True),
@@ -926,6 +1236,7 @@ class RulesEditor(tk.Toplevel):
         super().__init__(app)
         self.app = app
         self.rules = copy.deepcopy(app.rules)
+        self.question_ids = list(app.question_ids)
         self.current_number: int | None = None
         self.problem_var = tk.StringVar()
         self.title("문제별 배점기준·유사답안·감점답안 설정")
@@ -1018,7 +1329,7 @@ class RulesEditor(tk.Toplevel):
     def _refresh_problem_list(self):
         selected = self.problem_list.curselection() if hasattr(self, "problem_list") else ()
         self.problem_list.delete(0, "end")
-        for number in range(1, 11):
+        for number in self.question_ids:
             self.problem_list.insert("end", self.rules[str(number)]["problem"])
         if selected:
             self.problem_list.selection_set(selected[0])
@@ -1027,7 +1338,7 @@ class RulesEditor(tk.Toplevel):
         selected = self.problem_list.curselection()
         if not selected:
             return
-        self.current_number = selected[0] + 1
+        self.current_number = self.question_ids[selected[0]]
         self.problem_var.set(self.rules[str(self.current_number)]["problem"])
         self._refresh_criteria()
 
@@ -1039,7 +1350,7 @@ class RulesEditor(tk.Toplevel):
             messagebox.showwarning("문제 설명 확인", "문제 설명을 입력해 주세요.", parent=self)
             return
         self.rules[str(self.current_number)]["problem"] = value
-        index = self.current_number - 1
+        index = self.question_ids.index(self.current_number)
         self.problem_list.delete(index)
         self.problem_list.insert(index, value)
         self.problem_list.selection_set(index)
@@ -1207,7 +1518,7 @@ class RulesEditor(tk.Toplevel):
             "전체 기본값 복원", "모든 배점기준, 유사답안, 감점답안을 처음 상태로 되돌릴까요?", parent=self,
         ):
             return
-        self.rules = make_default_rules()
+        self.rules = copy.deepcopy(self.app.default_rules)
         self.current_number = None
         self._refresh_problem_list()
         self.problem_list.selection_clear(0, "end")
@@ -1216,9 +1527,11 @@ class RulesEditor(tk.Toplevel):
 
     def _save(self):
         self._apply_problem_name()
-        self.rules = normalize_rules(self.rules)
+        self.rules = normalize_rules(self.rules, self.app.default_rules)
         try:
-            save_rules(self.rules)
+            save_rules(
+                self.rules, self.app.assessment_id, self.app.default_rules,
+            )
         except OSError as exc:
             messagebox.showerror("설정 저장 실패", str(exc), parent=self)
             return
@@ -1239,7 +1552,11 @@ class GraderApp(tk.Tk):
         self.paper_path = tk.StringVar()
         self.students_dir = tk.StringVar()
         self.status = tk.StringVar(value="정답 파일과 시험지 하나를 선택하세요.")
-        self.rules = load_rules()
+        self.assessment: AssessmentSpec | None = None
+        self.assessment_id = "legacy"
+        self.default_rules = make_default_rules()
+        self.question_ids = list(range(1, 11))
+        self.rules = load_rules("legacy", self.default_rules)
         self.results: list[StudentResult] = []
         self._build()
 
@@ -1260,22 +1577,61 @@ class GraderApp(tk.Tk):
         ttk.Button(actions, text="폴더의 학생 답안 채점", command=self.choose_students).pack(side="left")
         ttk.Button(actions, text="엑셀 저장", command=self.save).pack(side="left", padx=8)
         ttk.Button(
-            actions, text="배점기준·유사답안·감점답안 설정", command=lambda: RulesEditor(self),
+            actions, text="배점기준·유사답안·감점답안 설정", command=self.open_rules_editor,
         ).pack(side="left")
         ttk.Label(actions, textvariable=self.status).pack(side="right")
 
-        self.tree = ttk.Treeview(
-            frame,
-            columns=("id", "name", "type", *[f"q{i}" for i in range(1, 11)], "total", "note"),
-            show="headings",
-        )
+        tree_frame = ttk.Frame(frame)
+        tree_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tree_frame, show="headings")
+        x_scroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
+        y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(xscrollcommand=x_scroll.set, yscrollcommand=y_scroll.set)
+        self._configure_tree(len(self.question_ids))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+
+    def _configure_tree(self, question_count: int):
+        keys = ("id", "name", "type", *[f"q{i}" for i in range(1, question_count + 1)], "total", "note")
+        self.tree.configure(columns=keys)
         columns = [("id", "학번", 80), ("name", "이름", 80), ("type", "유형", 65)]
-        columns += [(f"q{i}", f"{i}번", 48) for i in range(1, 11)]
+        columns += [(f"q{i}", f"{i}번", 48) for i in range(1, question_count + 1)]
         columns += [("total", "총점", 60), ("note", "확인사항", 270)]
         for key, label, width in columns:
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, anchor="center" if key != "note" else "w")
-        self.tree.pack(fill="both", expand=True)
+
+    def prepare_assessment(self) -> bool:
+        if not self.answer_path.get() or not self.paper_path.get():
+            messagebox.showwarning("기준 파일 필요", "정답 파일과 시험지 하나를 먼저 선택하세요.")
+            return False
+        try:
+            assessment = build_assessment_spec(self.answer_path.get(), self.paper_path.get())
+        except Exception as exc:
+            messagebox.showerror("기준 파일 분석 실패", str(exc))
+            return False
+        storage_id = "legacy" if assessment.mode == "legacy" else assessment.assessment_id
+        changed = self.assessment is None or storage_id != self.assessment_id
+        self.assessment = assessment
+        self.assessment_id = storage_id
+        self.default_rules = copy.deepcopy(assessment.default_rules)
+        self.question_ids = list(assessment.question_ids)
+        if changed:
+            self.rules = load_rules(storage_id, self.default_rules)
+            self.results = []
+            self.tree.delete(*self.tree.get_children())
+        self._configure_tree(assessment.question_count)
+        self.status.set(
+            f"기준 파일 분석 완료: {assessment.question_count}문항, 총 {total_max(self.rules)}점"
+        )
+        return True
+
+    def open_rules_editor(self):
+        if self.prepare_assessment():
+            RulesEditor(self)
 
     @staticmethod
     def _file_row(parent, row, label, variable):
@@ -1293,8 +1649,7 @@ class GraderApp(tk.Tk):
             self.students_dir.set(path)
 
     def choose_students(self):
-        if not self.answer_path.get() or not self.paper_path.get():
-            messagebox.showwarning("기준 파일 필요", "정답 파일과 시험지 하나를 먼저 선택하세요.")
+        if not self.prepare_assessment():
             return
         if not self.students_dir.get():
             self.choose_folder()
@@ -1304,15 +1659,23 @@ class GraderApp(tk.Tk):
         if not paths:
             messagebox.showwarning("학생 답안 없음", "선택한 폴더에서 PC로 시작하는 .py 파일을 찾지 못했습니다.")
             return
-        self.results = [grade_student(path, self.rules) for path in paths]
+        form_mappings = infer_form_mappings(paths, self.assessment) if self.assessment else {}
+        self.results = [
+            grade_student(path, self.rules, self.assessment, form_mappings) for path in paths
+        ]
         self.tree.delete(*self.tree.get_children())
         for student in sorted(self.results, key=lambda item: item.student_id):
-            scores = [next(q.earned for q in student.questions if q.form_number == i) for i in range(1, 11)]
+            scores = [
+                next((q.earned for q in student.questions if q.form_number == i), 0)
+                for i in range(1, len(self.question_ids) + 1)
+            ]
             self.tree.insert("", "end", values=(
                 student.student_id, student.name, student.exam_type, *scores,
                 student.total, "; ".join(student.notes),
             ))
-        self.status.set(f"{len(self.results)}명 채점 완료")
+        self.status.set(
+            f"{len(self.results)}명 채점 완료 · {len(self.question_ids)}문항 · 총 {total_max(self.rules)}점"
+        )
 
     def save(self):
         if not self.results:
@@ -1329,19 +1692,29 @@ class GraderApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("저장 실패", str(exc))
             return
-        messagebox.showinfo("저장 완료", f"홀수형·짝수형 두 시트로 저장했습니다.\n{path}")
+        types = "·".join(sorted({student.exam_type for student in self.results}))
+        messagebox.showinfo("저장 완료", f"{types} 유형별 시트로 저장했습니다.\n{path}")
 
 
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--students-dir")
+    parser.add_argument("--answer")
+    parser.add_argument("--paper")
     parser.add_argument("--output")
     parser.add_argument("--json-output")
     args, _ = parser.parse_known_args()
     if args.students_dir and (args.output or args.json_output):
-        rules = load_rules()
+        assessment = None
+        if args.answer and args.paper:
+            assessment = build_assessment_spec(args.answer, args.paper)
+            storage_id = "legacy" if assessment.mode == "legacy" else assessment.assessment_id
+            rules = load_rules(storage_id, assessment.default_rules)
+        else:
+            rules = load_rules()
         paths = sorted(Path(args.students_dir).glob("PC*.py"))
-        results = [grade_student(path, rules) for path in paths]
+        form_mappings = infer_form_mappings(paths, assessment) if assessment else {}
+        results = [grade_student(path, rules, assessment, form_mappings) for path in paths]
         if args.output:
             export_xlsx(results, args.output, rules)
         if args.json_output:
