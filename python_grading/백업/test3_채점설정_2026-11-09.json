@@ -1,0 +1,241 @@
+{
+  "1": {
+    "problem": "이어폰을 연결하려고 합니다. 현재 연결 이름 connected가 내 이어폰 이름 my_device와 같으면",
+    "criteria": [
+      {
+        "id": "reference-1-1",
+        "label": "연결 기기 비교 조건",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "if connected == my_device:",
+        "alternatives": [
+          "my_device == connected:"
+        ],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-1-2",
+        "label": "if-else 구문 완성",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "else:",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "2": {
+    "problem": "학교 축제 미션의 누적 포인트 points에 따라 배지를 정합니다. 500점 이상이면 골드,",
+    "criteria": [
+      {
+        "id": "reference-2-1",
+        "label": "상위 구간 조건",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "if points >= 500:",
+        "alternatives": [],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-2-2",
+        "label": "중간 구간 조건",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "elif points >= 200:",
+        "alternatives": [
+          "elif 200<=points<500:",
+          "elif 200<=points:",
+          "elif 500 > points >= 200:"
+        ],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-2-3",
+        "label": "나머지 구간 처리",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "else:",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "3": {
+    "problem": "학생 영화제의 참가 신청을 확인합니다. 내 이름 applicant가 신청 명단 participants에 있으면",
+    "criteria": [
+      {
+        "id": "reference-3-1",
+        "label": "리스트 포함 여부 판단",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "if applicant in participants:",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "4": {
+    "problem": "수학여행을 앞두고 빌릴 수 있는 물품과 남은 수량을 안내합니다. inventory의 등록 순서대로 물품 이름과 수량을 출력하세요.",
+    "criteria": [
+      {
+        "id": "reference-4-1",
+        "label": "딕셔너리 반복구문 완성",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "for item in inventory:",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "5": {
+    "problem": "영상 촬영 준비 화면에 남은 시간을 60초, 45초, 30초, 15초, 0초 순서로 표시하세요.",
+    "criteria": [
+      {
+        "id": "reference-5-1",
+        "label": "range 사용",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "for second in range(60, -1, -15):",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "6": {
+    "problem": "티켓의 시간대별 판매 수량 sold_counts와 표 한 장의 가격 ticket_price가 주어집니다.",
+    "criteria": [
+      {
+        "id": "reference-6-1",
+        "label": "수량별 매출 누적",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "revenue += sold * ticket_price",
+        "alternatives": [
+          "revenue=revenue+sold*ticket_price",
+          "revenue=revenue+ticket_price*sold",
+          "revenue+=ticket_price*sold"
+        ],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "7": {
+    "problem": "영상 파일을 압축할 때마다 크기가 절반이 된다고 가정합니다. 현재 size_mb가 150MB보다 큰 동안 while문으로 압축하고,",
+    "criteria": [
+      {
+        "id": "reference-7-1",
+        "label": "압축 반복 조건",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "while size_mb > 150:",
+        "alternatives": [],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-7-2",
+        "label": "파일 크기 갱신(몫연산자 사용하여 1/2로 갱신되게 설정",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "size_mb = size_mb // 2",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "8": {
+    "problem": "보조배터리 대여함의 상태 status에서 0은 대여 가능, 1은 대여 중입니다. 앞에서부터 확인해 처음",
+    "criteria": [
+      {
+        "id": "reference-8-1",
+        "label": "대여 가능한 함 판단",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "if status[index] == 0:",
+        "alternatives": [],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-8-2",
+        "label": "첫번째 대여 가능한 함 번호",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "print('대여 가능:', index + 1, '번 함')",
+        "alternatives": [
+          "1+index"
+        ],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-8-3",
+        "label": "반복 종료",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "break",
+        "alternatives": [],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-8-4",
+        "label": "빈 함이 없을때  처리",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "if not found:",
+        "alternatives": [
+          "found == False",
+          "not 0 in status:"
+        ],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "9": {
+    "problem": "CIT 모둠별 발표 영상 조회 수 views가 2차원 리스트로 주어집니다.",
+    "criteria": [
+      {
+        "id": "reference-9-1",
+        "label": "모둠 안의 조회 수 순회",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "for count in group:",
+        "alternatives": [],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-9-2",
+        "label": "기준 조회 수 판단",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "if count >= 100:",
+        "alternatives": [],
+        "penalty_answers": []
+      }
+    ]
+  },
+  "10": {
+    "problem": "학교 축제에서 이틀 동안 판매한 굿즈 수량 sales가 주어집니다. 각 요소는 하루의 판매 기록이고",
+    "criteria": [
+      {
+        "id": "reference-10-1",
+        "label": "날짜별 누적 변수 재초기화",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "daily = 0",
+        "alternatives": [],
+        "penalty_answers": []
+      },
+      {
+        "id": "reference-10-2",
+        "label": "해당 날짜 판매 수량 누적",
+        "points": 1,
+        "builtin_label": "",
+        "reference_answer": "daily += sold",
+        "alternatives": [
+          "daily=daily+sold",
+          "daily=daily+sold"
+        ],
+        "penalty_answers": []
+      }
+    ]
+  }
+}

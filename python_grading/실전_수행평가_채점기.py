@@ -61,6 +61,7 @@ def make_default_rules() -> dict[str, dict]:
                     "points": points,
                     "builtin_label": label,
                     "reference_answer": "",
+                    "reference_indent": 0,
                     "alternatives": [],
                     "penalty_answers": [],
                 }
@@ -90,6 +91,10 @@ def normalize_rules(payload: object, defaults: dict[str, dict] | None = None) ->
             source = {}
         criteria = []
         raw_criteria = source.get("criteria", [])
+        default_criteria = defaults[key].get("criteria", [])
+        defaults_by_id = {
+            str(item.get("id", "")): item for item in default_criteria if isinstance(item, dict)
+        }
         if isinstance(raw_criteria, list):
             for index, item in enumerate(raw_criteria):
                 if not isinstance(item, dict):
@@ -101,6 +106,9 @@ def normalize_rules(payload: object, defaults: dict[str, dict] | None = None) ->
                     points = 1
                 if not label:
                     continue
+                fallback = defaults_by_id.get(str(item.get("id", "")), {})
+                if not fallback and index < len(default_criteria):
+                    fallback = default_criteria[index]
                 alternatives = item.get("alternatives", [])
                 if not isinstance(alternatives, list):
                     alternatives = []
@@ -133,7 +141,12 @@ def normalize_rules(payload: object, defaults: dict[str, dict] | None = None) ->
                     "label": label,
                     "points": points,
                     "builtin_label": str(item.get("builtin_label", "")).strip(),
-                    "reference_answer": str(item.get("reference_answer", "")).strip(),
+                    "reference_answer": str(
+                        item.get("reference_answer") or fallback.get("reference_answer", "")
+                    ).strip(),
+                    "reference_indent": max(0, int(
+                        item.get("reference_indent", fallback.get("reference_indent", 0)) or 0
+                    )),
                     "alternatives": [str(value).strip() for value in alternatives if str(value).strip()],
                     "penalty_answers": normalized_penalties,
                 })
@@ -280,6 +293,11 @@ def split_code_and_comment(line: str) -> tuple[str, str]:
     return line.rstrip(), ""
 
 
+def leading_indent_width(line: str) -> int:
+    prefix = line[:len(line) - len(line.lstrip(" \t"))]
+    return len(prefix.expandtabs(4))
+
+
 def criteria_from_answer_unit(number: int, unit: str) -> list[dict]:
     criteria: list[dict] = []
     labels_seen: Counter[str] = Counter()
@@ -287,8 +305,9 @@ def criteria_from_answer_unit(number: int, unit: str) -> list[dict]:
         candidate = raw_line
         if raw_line.lstrip().startswith("#"):
             candidate = commented_code_candidate(raw_line) or ""
-        code, comment = split_code_and_comment(candidate)
-        code = code.strip()
+        code_with_indent, comment = split_code_and_comment(candidate)
+        reference_indent = leading_indent_width(code_with_indent)
+        code = code_with_indent.strip()
         if not code or "[문제" in code or not re.search(r"\d+\s*점", comment):
             continue
         point_segments = [
@@ -314,6 +333,7 @@ def criteria_from_answer_unit(number: int, unit: str) -> list[dict]:
                 "points": points,
                 "builtin_label": "",
                 "reference_answer": code,
+                "reference_indent": reference_indent,
                 "alternatives": [],
                 "penalty_answers": [],
             })
@@ -533,7 +553,7 @@ def identify_canonical_question(block: str) -> int | None:
 
 def detect_type(path: str | Path, text: str, sections: dict[int, str]) -> str:
     name = Path(path).name
-    form_match = re.search(r"\(([AB])형\)", name, re.IGNORECASE)
+    form_match = re.search(r"(?:^|[_()])([AB])형(?:[_.)]|$)", name, re.IGNORECASE)
     if form_match:
         return f"{form_match.group(1).upper()}형"
     if re.search(r"(?:_|\))홀(?:[_.)]|$)", name) or re.search(r"홀수형", name):
@@ -774,20 +794,183 @@ def compact_code(text: str) -> str:
     return re.sub(r"\s+", "", active_code(text))
 
 
-def alternative_matches(block: str, alternative: str) -> bool:
-    """Match an accepted code snippet as an AST subtree, with a text fallback."""
-    student_code = active_code(block)
+def active_code_with_indentation(block: str) -> str:
+    """Return active source while retaining line positions and indentation."""
+    lines: list[str] = []
+    for line in block.splitlines():
+        if line.lstrip().startswith("#"):
+            restored = commented_code_candidate(line)
+            lines.append(restored.rstrip() if restored is not None else "")
+            continue
+        code = split_code_comment(line).rstrip()
+        if not code.strip() or "[문제" in code:
+            lines.append("")
+        else:
+            lines.append(code)
+    return "\n".join(lines)
+
+
+class _ExpressionNormalizer(ast.NodeTransformer):
+    """Normalize harmless operand order changes in commutative arithmetic."""
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        return ast.copy_location(ast.Name(id=node.id, ctx=ast.Load()), node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        node = self.generic_visit(node)
+        node.ctx = ast.Load()
+        return node
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        node = self.generic_visit(node)
+        node.ctx = ast.Load()
+        return node
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        node = self.generic_visit(node)
+        if not isinstance(node.op, (ast.Add, ast.Mult)):
+            return node
+        operator_type = type(node.op)
+
+        def flatten(value: ast.AST) -> list[ast.AST]:
+            if isinstance(value, ast.BinOp) and isinstance(value.op, operator_type):
+                return flatten(value.left) + flatten(value.right)
+            return [value]
+
+        operands = flatten(node)
+        operands.sort(key=lambda value: ast.dump(value, include_attributes=False))
+        rebuilt = operands[0]
+        for operand in operands[1:]:
+            rebuilt = ast.BinOp(left=rebuilt, op=operator_type(), right=operand)
+        return ast.copy_location(rebuilt, node)
+
+
+def canonical_ast(node: ast.AST) -> str:
+    normalized = _ExpressionNormalizer().visit(copy.deepcopy(node))
+    ast.fix_missing_locations(normalized)
+    return ast.dump(normalized, include_attributes=False)
+
+
+def assignment_signature(node: ast.AST) -> tuple | None:
+    if isinstance(node, ast.AugAssign):
+        target = copy.deepcopy(node.target)
+        value = ast.BinOp(left=copy.deepcopy(node.target), op=copy.deepcopy(node.op), right=node.value)
+    elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+        value = node.value
+    else:
+        return None
+    return "assign", canonical_ast(target), canonical_ast(value)
+
+
+def statement_signature(node: ast.AST) -> tuple:
+    assignment = assignment_signature(node)
+    if assignment is not None:
+        return assignment
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return "for", canonical_ast(node.target), canonical_ast(node.iter)
+    if isinstance(node, ast.While):
+        return "while", canonical_ast(node.test)
+    if isinstance(node, ast.If):
+        return "if", canonical_ast(node.test)
+    if isinstance(node, ast.Expr):
+        return "expr", canonical_ast(node.value)
+    if isinstance(node, ast.Break):
+        return "break",
+    if isinstance(node, ast.Continue):
+        return "continue",
+    if isinstance(node, ast.Pass):
+        return "pass",
+    return "node", canonical_ast(node)
+
+
+def code_statement_signature(code: str) -> tuple | None:
+    stripped = code.strip()
+    if not stripped:
+        return None
+    if re.match(r"^elif\b", stripped):
+        header = re.sub(r"^elif\b", "if", stripped, count=1)
+        try:
+            node = ast.parse(header + "\n    pass").body[0]
+            return "elif", canonical_ast(node.test)
+        except (SyntaxError, AttributeError):
+            return None
+    if re.fullmatch(r"else\s*:", stripped):
+        return "else",
+    try:
+        tree = ast.parse(stripped)
+    except SyntaxError:
+        if not stripped.endswith(":"):
+            return None
+        try:
+            tree = ast.parse(stripped + "\n    pass")
+        except SyntaxError:
+            return None
+    if len(tree.body) != 1:
+        return None
+    return statement_signature(tree.body[0])
+
+
+def statement_candidates(block: str) -> list[tuple[tuple, int]]:
+    source = active_code_with_indentation(block)
+    lines = source.splitlines()
+    candidates: list[tuple[tuple, int]] = []
+
+    # Parse the complete problem whenever possible, so nested statements are found.
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.stmt) or not hasattr(node, "lineno"):
+                continue
+            line = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
+            candidates.append((statement_signature(node), leading_indent_width(line)))
+
+    # An unfinished neighboring blank must not prevent an independently valid line
+    # from being graded. Parse every source line as a second, tolerant pass.
+    for line in lines:
+        if not line.strip():
+            continue
+        signature = code_statement_signature(line)
+        if signature is not None:
+            candidates.append((signature, leading_indent_width(line)))
+    return candidates
+
+
+def alternative_matches(block: str, alternative: str, reference_indent: int = 0) -> bool:
+    """Match code semantics, enforcing indentation only for an indented answer blank."""
+    student_code = active_code_with_indentation(block)
     if not student_code or not alternative.strip():
         return False
+
+    expected_signature = code_statement_signature(alternative)
+    if expected_signature is not None:
+        for student_signature, student_indent in statement_candidates(block):
+            if student_signature != expected_signature:
+                continue
+            if reference_indent > 0 and student_indent != reference_indent:
+                continue
+            return True
+
     try:
         student_tree = ast.parse(student_code)
         answer_tree = ast.parse(alternative)
     except SyntaxError:
         normalized = re.sub(r"\s+", "", alternative)
-        return bool(normalized) and normalized in compact_code(block)
+        if not normalized:
+            return False
+        for line in active_code_with_indentation(block).splitlines():
+            if normalized not in re.sub(r"\s+", "", line):
+                continue
+            if reference_indent > 0 and leading_indent_width(line) != reference_indent:
+                continue
+            return True
+        return False
 
     student_nodes = {
-        ast.dump(node, include_attributes=False)
+        canonical_ast(node)
         for node in ast.walk(student_tree)
     }
     expected_nodes: list[ast.AST] = []
@@ -797,7 +980,7 @@ def alternative_matches(block: str, alternative: str) -> bool:
         else:
             expected_nodes.append(statement)
     return bool(expected_nodes) and all(
-        ast.dump(node, include_attributes=False) in student_nodes
+        canonical_ast(node) in student_nodes
         for node in expected_nodes
     )
 
@@ -811,14 +994,27 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
         builtin = builtins.get(str(criterion.get("builtin_label", "")))
         builtin_ok = bool(builtin and builtin.earned >= builtin.maximum)
         reference_answer = str(criterion.get("reference_answer", "")).strip()
-        reference_ok = bool(reference_answer and alternative_matches(block, reference_answer))
+        reference_indent = max(0, int(criterion.get("reference_indent", 0) or 0))
+        reference_content_ok = bool(
+            reference_answer and alternative_matches(block, reference_answer)
+        )
+        reference_ok = bool(
+            reference_answer and alternative_matches(block, reference_answer, reference_indent)
+        )
         matched_penalties = [
             penalty for penalty in criterion.get("penalty_answers", [])
             if alternative_matches(block, str(penalty.get("pattern", "")))
         ]
         matched_answer = next(
-            (answer for answer in criterion.get("alternatives", []) if alternative_matches(block, answer)),
+            (
+                answer for answer in criterion.get("alternatives", [])
+                if alternative_matches(block, answer, reference_indent)
+            ),
             None,
+        )
+        alternative_content_ok = any(
+            alternative_matches(block, answer)
+            for answer in criterion.get("alternatives", [])
         )
         if matched_penalties:
             deduction = min(points, sum(int(item["deduction"]) for item in matched_penalties))
@@ -834,6 +1030,9 @@ def grade_with_rules(canonical: int, block: str, rules: dict[str, dict]) -> list
             if len(preview) > 55:
                 preview = preview[:52] + "..."
             reason = f"등록된 유사답안 인정: {preview}"
+        elif reference_indent > 0 and (reference_content_ok or alternative_content_ok):
+            earned = 0
+            reason = f"답안 내용은 맞지만 들여쓰기 위치가 올바르지 않음(기준 {reference_indent}칸)"
         elif builtin:
             earned = 0
             reason = builtin.reason
