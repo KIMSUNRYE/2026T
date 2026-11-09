@@ -471,14 +471,21 @@ def split_code_comment(line: str) -> str:
 
 def commented_code_candidate(line: str) -> str | None:
     """Restore one leading comment marker only when its content looks like Python."""
-    match = re.match(r"^(\s*)#+ ?(.*)$", line)
+    match = re.match(r"^(\s*)#+(.*)$", line)
     if not match:
         return None
     before_hash, content = match.groups()
+    # A conventional ``# code`` comment has one separator space, but IDLE's
+    # Alt+3 toggle produces ``##    indented_code``.  Removing one space from
+    # the latter changes a correct 4/8/12-space indentation into 3/7/11.
+    if content.startswith(" ") and not content.startswith("  "):
+        content = content[1:]
     if not content.strip() or "[문제" in content:
         return None
     candidate = before_hash + content
-    stripped = candidate.strip()
+    # Ignore a trailing explanation comment while deciding whether a restored
+    # compound header (if/for/while/elif) is valid Python.
+    stripped = split_code_comment(candidate).strip()
     try:
         ast.parse(stripped)
         return candidate
