@@ -1,0 +1,11 @@
+.claim-name-dialog{position:fixed;inset:0;margin:auto;width:min(460px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;border:1px solid #e5d8b9;border-radius:22px;padding:30px;color:#344b3b;background:#fffdf6;box-shadow:0 20px 70px #263b3440;box-sizing:border-box}
+.claim-name-dialog::backdrop{background:#253c3573;backdrop-filter:blur(3px)}
+.claim-name-dialog h2{font-size:22px;line-height:1.5;margin:12px 0 16px;letter-spacing:-.5px}
+.claim-name-dialog p{font-size:14px;line-height:1.8;margin:12px 0}
+.claim-account{display:flex;flex-direction:column;gap:7px;padding:16px;background:#f0f4e6;border-radius:12px;overflow-wrap:anywhere}
+.claim-account strong{font-size:17px}.claim-account span{font-size:13px;color:#6b7e60}
+.claim-name-dialog .claim-joined{background:#fff1d4;padding:13px;border-radius:10px;font-size:13px}
+.claim-name-dialog .claim-help{font-size:12px;color:#7d856f}
+.claim-actions{display:flex;gap:10px;margin-top:24px}.claim-actions button{flex:1;min-height:46px;white-space:normal;line-height:1.5}
+.claim-actions button:focus-visible{outline:3px solid #527e63;outline-offset:3px}
+@media(max-width:480px){.claim-name-dialog{padding:23px}.claim-name-dialog h2{font-size:20px}.claim-actions{flex-direction:column-reverse}.claim-actions button{width:100%}}

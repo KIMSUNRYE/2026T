@@ -1,0 +1,10 @@
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import {JSDOM,VirtualConsole} from 'jsdom';
+const html=fs.readFileSync('gas/Index.html','utf8');
+const state={ok:true,session:{email:'owner@example.org',isAdmin:true,teacherId:null},appUrl:'https://example.invalid/user',adminUrl:'https://example.invalid/admin',sheetUrl:'https://example.invalid/sheet',domainConfig:{mode:'restricted',domains:['example.org']},settings:{},resetInfo:null,teachers:[{id:1,name:'가상 김하늘',dept:'예시',prize:10000,groupId:null,canClaim:false,accountLinked:false}],groups:[]};
+for(const mode of ['admin','user'])test('bundled '+mode+' UI renders using mock transport',async()=>{
+ const st=structuredClone(state);if(mode==='user'){st.session={email:'user@example.org',isAdmin:false,teacherId:null};st.domainConfig=null;st.adminUrl='';st.sheetUrl='';st.teachers[0].canClaim=true;}
+ const output=html.replace('"__MOY_MODE_PLACEHOLDER_5a62e4__"',JSON.stringify(mode)).replace('"__MOY_TOKEN_PLACEHOLDER_5a62e4__"','"test"');
+ const errors=[];const vc=new VirtualConsole();vc.on('error',(...x)=>errors.push(x.join(' ')));vc.on('jsdomError',e=>errors.push(e.message));const dom=new JSDOM(output,{runScripts:'dangerously',url:'https://example.invalid/app',virtualConsole:vc,beforeParse(w){w.setImmediate=setImmediate;w.clearImmediate=clearImmediate;w.google={script:{run:{withSuccessHandler(ok){return {withFailureHandler(){return {api(){ok(st)}}}}}}}}}});
+ try{const {document}=dom.window;for(let i=0;i<30&&!document.querySelector('.page-heading');i++)await new Promise(r=>setTimeout(r,20));assert.equal(errors.length,0,errors.join('\n'));const txt=document.body.innerText||document.querySelector('#root').textContent;if(mode==='admin'){assert.ok(txt.includes('사용자 접속 도메인 설정'));assert.ok(txt.includes('관리자 페이지'));}else{assert.ok(txt.includes('본인 이름을 선택해 주세요'));assert.ok(txt.includes('가상 김하늘'));assert.equal(document.querySelector('[aria-label="관리자 페이지"]'),null);assert.ok(!txt.includes('사용자 접속 도메인 설정'));}}
+ finally{dom.window.close();}
+});

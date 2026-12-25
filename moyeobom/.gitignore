@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.clasp.json
+*.local.json
+*.bak
+*.zip
+*.xlsx
+*.png
+*.log
+backups/
+exports/
